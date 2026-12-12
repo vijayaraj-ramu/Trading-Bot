@@ -1,0 +1,9 @@
+{
+  "name": "delta-trading-bot",
+  "private": true,
+  "scripts": {
+    "setup": "${PYTHON_BIN:-python3.12} -m venv .venv && .venv/bin/python -m pip install -r requirements.txt",
+    "start": "BOT_ENV=live .venv/bin/python -u bot.py",
+    "start:test": "BOT_ENV=test .venv/bin/python -u bot.py"
+  }
+}
