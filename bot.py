@@ -8,6 +8,7 @@ import requests
 import pandas as pd
 
 import config
+from notifications import notify
 from strategies import ema_crossover, supertrend, supertrend_recovery
 
 TF_SECONDS = {"5s":5,"1m": 60, "3m": 180, "5m": 300, "15m": 900, "30m": 1800,
@@ -70,6 +71,18 @@ def rt(x, tick):  # round to tick
     return round(round(x / tick) * tick, 8)
 
 
+def _order_id(response):
+    if isinstance(response, dict):
+        result = response.get("result")
+        if isinstance(result, dict) and "id" in result:
+            return result["id"]
+    return None
+
+
+def _side_label(size):
+    return "LONG" if size > 0 else "SHORT"
+
+
 def place_order(product_id, side, price, sym_cfg, tick):
     body = {
         "product_id": product_id,
@@ -77,22 +90,27 @@ def place_order(product_id, side, price, sym_cfg, tick):
         "side": side,
         "order_type": "market_order",
     }
+    sl_price = None
+    tp_price = None
     if sym_cfg.sl_pct is not None:
         sl = price * (1 - sym_cfg.sl_pct) if side == "buy" else price * (1 + sym_cfg.sl_pct)
-        body["bracket_stop_loss_price"] = str(rt(sl, tick))
+        sl_price = str(rt(sl, tick))
+        body["bracket_stop_loss_price"] = sl_price
     if sym_cfg.tp_pct is not None:
         tp = price * (1 + sym_cfg.tp_pct) if side == "buy" else price * (1 - sym_cfg.tp_pct)
-        body["bracket_take_profit_price"] = str(rt(tp, tick))
-    return api("POST", "/v2/orders", body=body, auth=True)
+        tp_price = str(rt(tp, tick))
+        body["bracket_take_profit_price"] = tp_price
+    response = api("POST", "/v2/orders", body=body, auth=True)
+    return response, sl_price, tp_price
 
 
-def execute_signal(product_id, side, price, sym_cfg, tick, reverse_position=False):
-    size = position_size(product_id)
+def execute_signal(product_id, side, price, sym_cfg, tick, reverse_position=False, known_size=None):
+    size = position_size(product_id) if known_size is None else known_size
     if size:
         opposite = (size > 0 and side == "sell") or (size < 0 and side == "buy")
         if not reverse_position or not opposite:
             print(f"[{sym_cfg.symbol}] Position already open, skipping.")
-            return
+            return size
 
         close_order = api("POST", "/v2/orders", body={
             "product_id": product_id,
@@ -109,7 +127,31 @@ def execute_signal(product_id, side, price, sym_cfg, tick, reverse_position=Fals
         else:
             raise RuntimeError(f"[{sym_cfg.symbol}] Position closure could not be confirmed. Reversal entry skipped.")
 
-    print(f"[{sym_cfg.symbol}] Order:", place_order(product_id, side, price, sym_cfg, tick))
+        close_lines = [
+            f"POSITION CLOSED (REVERSAL) | {sym_cfg.symbol}",
+            f"Closed: {_side_label(size)} | Size: {abs(size)}",
+            f"Strategy: {sym_cfg.strategy} ({sym_cfg.timeframe})",
+            f"Ref Price: {price}",
+        ]
+        close_id = _order_id(close_order)
+        if close_id is not None:
+            close_lines.append(f"Order ID: {close_id}")
+        notify("\n".join(close_lines))
+
+    order_res, sl_price, tp_price = place_order(product_id, side, price, sym_cfg, tick)
+    print(f"[{sym_cfg.symbol}] Order:", order_res)
+    order_lines = [
+        f"ORDER OPENED | {sym_cfg.symbol}",
+        f"Side: {side.upper()} | Size: {sym_cfg.size}",
+        f"Strategy: {sym_cfg.strategy} ({sym_cfg.timeframe})",
+        f"Ref Price: {price}",
+        f"SL: {sl_price or 'None'} | TP: {tp_price or 'None'}",
+    ]
+    order_id = _order_id(order_res)
+    if order_id is not None:
+        order_lines.append(f"Order ID: {order_id}")
+    notify("\n".join(order_lines))
+    return sym_cfg.size if side == "buy" else -sym_cfg.size
 
 
 STRATEGIES = {
@@ -118,6 +160,9 @@ STRATEGIES = {
     "supertrend_recovery": supertrend_recovery,
 }
 REVERSAL_STRATEGIES = {supertrend, supertrend_recovery}
+
+
+ERROR_NOTIFY_COOLDOWN = 300
 
 
 def next_run_time(tf, now=None):
@@ -140,6 +185,7 @@ def build_symbol_states():
                 f"Choose from {', '.join(TF_SECONDS)}."
             )
         pid, tick = get_product_info(sym_cfg.symbol, sym_cfg.tick)
+        initial_size = position_size(pid) if not config.DRY_RUN else None
         states.append({
             "cfg": sym_cfg,
             "strategy": strategy,
@@ -147,6 +193,9 @@ def build_symbol_states():
             "product_id": pid,
             "tick": tick,
             "last_candle": None,
+            "last_position_size": initial_size,
+            "last_error": None,
+            "last_error_at": 0.0,
             "next_run": 0.0,
         })
     return states
@@ -162,26 +211,60 @@ def run_symbol_step(state):
         return
 
     state["last_candle"] = candle
-    signal = state["strategy"].get_signal(df)
     price = float(df["close"].iloc[-1])
+
+    current_size = None
+    if not config.DRY_RUN:
+        current_size = position_size(state["product_id"])
+        prev_size = state["last_position_size"]
+        if prev_size and current_size == 0:
+            notify("\n".join([
+                f"POSITION CLOSED (SL/TP/MANUAL) | {cfg.symbol}",
+                f"Closed: {_side_label(prev_size)} | Size: {abs(prev_size)}",
+                f"Strategy: {cfg.strategy} ({cfg.timeframe})",
+                f"Ref Price: {price}",
+            ]))
+        state["last_position_size"] = current_size
+
+    signal = state["strategy"].get_signal(df)
     print(
         time.strftime("%H:%M:%S"),
         f"[{cfg.symbol} {cfg.timeframe} {cfg.strategy}] close={price} signal={signal}",
     )
     if signal and not config.DRY_RUN:
-        execute_signal(
+        state["last_position_size"] = execute_signal(
             state["product_id"],
             signal,
             price,
             cfg,
             state["tick"],
             reverse_position=state["strategy"] in REVERSAL_STRATEGIES,
+            known_size=current_size,
         )
+
+
+def _notify_error(state, error):
+    cfg = state["cfg"]
+    message = str(error)
+    now = time.time()
+    if (
+        state["last_error"] == message
+        and now - state["last_error_at"] < ERROR_NOTIFY_COOLDOWN
+    ):
+        return
+    state["last_error"] = message
+    state["last_error_at"] = now
+    notify("\n".join([
+        f"BOT ERROR | {cfg.symbol}",
+        f"Strategy: {cfg.strategy} ({cfg.timeframe})",
+        f"Error: {message}",
+    ]))
 
 
 def main():
     states = build_symbol_states()
     print(f"Bot started | DRY_RUN={config.DRY_RUN} | {config.BASE_URL}")
+    startup_lines = [f"BOT STARTED | DRY_RUN={config.DRY_RUN}"]
     for state in states:
         cfg = state["cfg"]
         print(
@@ -189,6 +272,10 @@ def main():
             f"size={cfg.size} sl={cfg.sl_pct} tp={cfg.tp_pct} "
             f"tick={state['tick']} product_id={state['product_id']}"
         )
+        startup_lines.append(
+            f"- {cfg.symbol}: {cfg.strategy} ({cfg.timeframe}) size={cfg.size}"
+        )
+    notify("\n".join(startup_lines))
 
     while True:
         now = time.time()
@@ -197,8 +284,10 @@ def main():
                 continue
             try:
                 run_symbol_step(state)
+                state["last_error"] = None
             except Exception as e:
                 print(f"[{state['cfg'].symbol}] Error:", e)
+                _notify_error(state, e)
             state["next_run"] = next_run_time(state["tf"])
 
         sleep_for = max(1.0, min(state["next_run"] for state in states) - time.time())
