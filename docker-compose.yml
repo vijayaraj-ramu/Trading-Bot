@@ -1,0 +1,31 @@
+services:
+  trading-bot:
+    build: .
+    container_name: trading-bot
+    restart: unless-stopped
+    environment:
+      BOT_ENV: live
+      TZ: Asia/Kolkata
+    volumes:
+      - ./.env:/app/.env:ro
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+  trading-bot-test:
+    build: .
+    container_name: trading-bot-test
+    profiles: ["test"]
+    restart: unless-stopped
+    environment:
+      BOT_ENV: test
+      TZ: Asia/Kolkata
+    volumes:
+      - ./.env.test:/app/.env.test:ro
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
