@@ -8,6 +8,7 @@ services:
       TZ: Asia/Kolkata
     volumes:
       - ./.env:/app/.env:ro
+      - ./data:/app/data
     logging:
       driver: json-file
       options:
@@ -24,6 +25,7 @@ services:
       TZ: Asia/Kolkata
     volumes:
       - ./.env.test:/app/.env.test:ro
+      - ./data:/app/data
     logging:
       driver: json-file
       options:

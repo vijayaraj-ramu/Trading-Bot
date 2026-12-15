@@ -11,5 +11,6 @@ RUN pip install --no-cache-dir -r requirements.txt
 COPY bot.py config.py ./
 COPY strategies ./strategies
 COPY notifications ./notifications
+COPY tracker ./tracker
 
 CMD ["python", "-u", "bot.py"]

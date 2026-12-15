@@ -225,3 +225,4 @@ __marimo__/
 
 # Local deployment notes
 AWS_DEPLOY.md
+data/

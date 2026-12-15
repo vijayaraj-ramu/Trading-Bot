@@ -4,6 +4,9 @@
   "scripts": {
     "setup": "${PYTHON_BIN:-python3.12} -m venv .venv && .venv/bin/python -m pip install -r requirements.txt",
     "start": "BOT_ENV=live .venv/bin/python -u bot.py",
-    "start:test": "BOT_ENV=test .venv/bin/python -u bot.py"
+    "start:test": "BOT_ENV=test .venv/bin/python -u bot.py",
+    "test:telegram": ".venv/bin/python -m notifications.telegram",
+    "stats": ".venv/bin/python -m tracker",
+    "stats:telegram": ".venv/bin/python -m tracker --telegram"
   }
 }

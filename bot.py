@@ -4,10 +4,12 @@ Install:  python -m pip install -r requirements.txt
 Run:      BOT_ENV=test python bot.py or python bot.py for live settings.
 """
 import time, hmac, hashlib, json
+from datetime import datetime, timedelta
 import requests
 import pandas as pd
 
 import config
+import tracker
 from notifications import notify
 from strategies import ema_crossover, supertrend, supertrend_recovery
 
@@ -40,7 +42,11 @@ def get_product_info(symbol, fallback_tick=None):
     tick = float(raw_tick) if raw_tick is not None else fallback_tick
     if tick is None or tick <= 0:
         raise ValueError(f"Invalid tick size for {symbol}: {tick!r}")
-    return int(result["id"]), tick
+    raw_contract_value = result.get("contract_value")
+    contract_value = float(raw_contract_value) if raw_contract_value is not None else 1.0
+    if contract_value <= 0:
+        contract_value = 1.0
+    return int(result["id"]), tick, contract_value
 
 
 def get_candles(symbol, timeframe, n=200):
@@ -83,6 +89,60 @@ def _side_label(size):
     return "LONG" if size > 0 else "SHORT"
 
 
+def _fill_price(response, fallback_price):
+    if isinstance(response, dict):
+        result = response.get("result")
+        if isinstance(result, dict):
+            raw = result.get("average_fill_price")
+            if raw not in (None, "", 0, "0"):
+                try:
+                    val = float(raw)
+                    if val > 0:
+                        return val
+                except (TypeError, ValueError):
+                    pass
+    return float(fallback_price)
+
+
+def _latest_close_fill_price(product_id, close_side, fallback_price):
+    try:
+        res = api("GET", "/v2/fills", {"product_id": product_id, "page_size": 5}, auth=True)
+        for fill in res.get("result") or []:
+            if fill.get("side") == close_side and fill.get("price"):
+                return float(fill["price"])
+    except Exception:
+        pass
+    return float(fallback_price)
+
+
+def _build_close_notification(header, sym_cfg, closed_side, closed_size, exit_price, closed_trade, order_id=None):
+    lines = [
+        f"{header} | {sym_cfg.symbol}",
+        f"Closed: {closed_side} | Size: {closed_size}",
+        f"Strategy: {sym_cfg.strategy} ({sym_cfg.timeframe})",
+    ]
+    if closed_trade is not None:
+        pnl = closed_trade["pnl"]
+        pnl_pct = closed_trade["pnl_pct"]
+        lines.append(f"Entry: {closed_trade['entry_price']} -> Exit: {exit_price}")
+        lines.append(f"PnL: {tracker.format_usd_inr(pnl)} ({pnl_pct:+.2f}%)")
+    else:
+        lines.append(f"Ref Price: {exit_price}")
+
+    if order_id is not None:
+        lines.append(f"Order ID: {order_id}")
+
+    summaries = tracker.get_strategy_summary(sym_cfg.strategy)
+    if summaries:
+        s = summaries[0]
+        lines.append(
+            f"Stats ({s['strategy']}): Trades={s['closed_trades']} | "
+            f"W={s['wins']} / L={s['losses']} ({s['win_rate']:.1f}%) | "
+            f"Net PnL={tracker.format_usd_inr(s['total_pnl'])}"
+        )
+    return "\n".join(lines)
+
+
 def place_order(product_id, side, price, sym_cfg, tick):
     body = {
         "product_id": product_id,
@@ -104,7 +164,16 @@ def place_order(product_id, side, price, sym_cfg, tick):
     return response, sl_price, tp_price
 
 
-def execute_signal(product_id, side, price, sym_cfg, tick, reverse_position=False, known_size=None):
+def execute_signal(
+    product_id,
+    side,
+    price,
+    sym_cfg,
+    tick,
+    reverse_position=False,
+    known_size=None,
+    contract_value=1.0,
+):
     size = position_size(product_id) if known_size is None else known_size
     if size:
         opposite = (size > 0 and side == "sell") or (size < 0 and side == "buy")
@@ -127,27 +196,45 @@ def execute_signal(product_id, side, price, sym_cfg, tick, reverse_position=Fals
         else:
             raise RuntimeError(f"[{sym_cfg.symbol}] Position closure could not be confirmed. Reversal entry skipped.")
 
-        close_lines = [
-            f"POSITION CLOSED (REVERSAL) | {sym_cfg.symbol}",
-            f"Closed: {_side_label(size)} | Size: {abs(size)}",
-            f"Strategy: {sym_cfg.strategy} ({sym_cfg.timeframe})",
-            f"Ref Price: {price}",
-        ]
         close_id = _order_id(close_order)
-        if close_id is not None:
-            close_lines.append(f"Order ID: {close_id}")
-        notify("\n".join(close_lines))
+        exit_price = _fill_price(close_order, price)
+        closed_trade = tracker.record_close(
+            sym_cfg.symbol,
+            exit_price,
+            close_reason="reversal",
+            order_id=close_id,
+        )
+        notify(_build_close_notification(
+            "POSITION CLOSED (REVERSAL)",
+            sym_cfg,
+            _side_label(size),
+            abs(size),
+            exit_price,
+            closed_trade,
+            order_id=close_id,
+        ))
 
     order_res, sl_price, tp_price = place_order(product_id, side, price, sym_cfg, tick)
     print(f"[{sym_cfg.symbol}] Order:", order_res)
+    order_id = _order_id(order_res)
+    entry_price = _fill_price(order_res, price)
+    tracker.record_open(
+        sym_cfg.symbol,
+        sym_cfg.strategy,
+        sym_cfg.timeframe,
+        side,
+        sym_cfg.size,
+        entry_price,
+        contract_value=contract_value,
+        order_id=order_id,
+    )
     order_lines = [
         f"ORDER OPENED | {sym_cfg.symbol}",
         f"Side: {side.upper()} | Size: {sym_cfg.size}",
         f"Strategy: {sym_cfg.strategy} ({sym_cfg.timeframe})",
-        f"Ref Price: {price}",
+        f"Entry Price: {entry_price}",
         f"SL: {sl_price or 'None'} | TP: {tp_price or 'None'}",
     ]
-    order_id = _order_id(order_res)
     if order_id is not None:
         order_lines.append(f"Order ID: {order_id}")
     notify("\n".join(order_lines))
@@ -184,7 +271,7 @@ def build_symbol_states():
                 f"Unsupported timeframe {sym_cfg.timeframe!r} for {sym_cfg.symbol}. "
                 f"Choose from {', '.join(TF_SECONDS)}."
             )
-        pid, tick = get_product_info(sym_cfg.symbol, sym_cfg.tick)
+        pid, tick, contract_value = get_product_info(sym_cfg.symbol, sym_cfg.tick)
         initial_size = position_size(pid) if not config.DRY_RUN else None
         states.append({
             "cfg": sym_cfg,
@@ -192,7 +279,9 @@ def build_symbol_states():
             "tf": TF_SECONDS[sym_cfg.timeframe],
             "product_id": pid,
             "tick": tick,
+            "contract_value": contract_value,
             "last_candle": None,
+            "last_price": None,
             "last_position_size": initial_size,
             "last_error": None,
             "last_error_at": 0.0,
@@ -212,18 +301,28 @@ def run_symbol_step(state):
 
     state["last_candle"] = candle
     price = float(df["close"].iloc[-1])
+    state["last_price"] = price
 
     current_size = None
     if not config.DRY_RUN:
         current_size = position_size(state["product_id"])
         prev_size = state["last_position_size"]
         if prev_size and current_size == 0:
-            notify("\n".join([
-                f"POSITION CLOSED (SL/TP/MANUAL) | {cfg.symbol}",
-                f"Closed: {_side_label(prev_size)} | Size: {abs(prev_size)}",
-                f"Strategy: {cfg.strategy} ({cfg.timeframe})",
-                f"Ref Price: {price}",
-            ]))
+            close_side = "sell" if prev_size > 0 else "buy"
+            exit_price = _latest_close_fill_price(state["product_id"], close_side, price)
+            closed_trade = tracker.record_close(
+                cfg.symbol,
+                exit_price,
+                close_reason="sl_tp_manual",
+            )
+            notify(_build_close_notification(
+                "POSITION CLOSED (SL/TP/MANUAL)",
+                cfg,
+                _side_label(prev_size),
+                abs(prev_size),
+                exit_price,
+                closed_trade,
+            ))
         state["last_position_size"] = current_size
 
     signal = state["strategy"].get_signal(df)
@@ -240,6 +339,7 @@ def run_symbol_step(state):
             state["tick"],
             reverse_position=state["strategy"] in REVERSAL_STRATEGIES,
             known_size=current_size,
+            contract_value=state["contract_value"],
         )
 
 
@@ -261,7 +361,32 @@ def _notify_error(state, error):
     ]))
 
 
+def _daily_report_enabled():
+    raw = config.read_optional_str("DAILY_REPORT")
+    return True if raw is None else raw.lower() == "true"
+
+
+def _daily_report_hhmm():
+    raw = config.read_optional_str("DAILY_REPORT_TIME") or "23:59"
+    parts = raw.split(":")
+    if len(parts) != 2:
+        raise ValueError("DAILY_REPORT_TIME must be HH:MM (24-hour format).")
+    hour, minute = int(parts[0]), int(parts[1])
+    if not (0 <= hour <= 23 and 0 <= minute <= 59):
+        raise ValueError("DAILY_REPORT_TIME must be a valid 24-hour time (00:00 to 23:59).")
+    return hour, minute
+
+
+def _next_daily_report_ts(hour, minute, now=None):
+    current = datetime.now().astimezone() if now is None else datetime.fromtimestamp(now).astimezone()
+    target = current.replace(hour=hour, minute=minute, second=0, microsecond=0)
+    if current >= target:
+        target += timedelta(days=1)
+    return target.timestamp()
+
+
 def main():
+    tracker.init_db()
     states = build_symbol_states()
     print(f"Bot started | DRY_RUN={config.DRY_RUN} | {config.BASE_URL}")
     startup_lines = [f"BOT STARTED | DRY_RUN={config.DRY_RUN}"]
@@ -270,12 +395,16 @@ def main():
         print(
             f"  - {cfg.symbol}: timeframe={cfg.timeframe} strategy={cfg.strategy} "
             f"size={cfg.size} sl={cfg.sl_pct} tp={cfg.tp_pct} "
-            f"tick={state['tick']} product_id={state['product_id']}"
+            f"tick={state['tick']} contract_value={state['contract_value']} product_id={state['product_id']}"
         )
         startup_lines.append(
             f"- {cfg.symbol}: {cfg.strategy} ({cfg.timeframe}) size={cfg.size}"
         )
     notify("\n".join(startup_lines))
+
+    daily_enabled = _daily_report_enabled()
+    report_hour, report_minute = _daily_report_hhmm()
+    next_report_at = _next_daily_report_ts(report_hour, report_minute) if daily_enabled else None
 
     while True:
         now = time.time()
@@ -290,7 +419,19 @@ def main():
                 _notify_error(state, e)
             state["next_run"] = next_run_time(state["tf"])
 
-        sleep_for = max(1.0, min(state["next_run"] for state in states) - time.time())
+        if daily_enabled and time.time() >= next_report_at:
+            open_prices = {
+                s["cfg"].symbol: s["last_price"]
+                for s in states
+                if s.get("last_price") is not None
+            }
+            notify(tracker.format_daily_report(open_prices=open_prices))
+            next_report_at = _next_daily_report_ts(report_hour, report_minute, now=time.time() + 60)
+
+        wake_times = [state["next_run"] for state in states]
+        if next_report_at is not None:
+            wake_times.append(next_report_at)
+        sleep_for = max(1.0, min(wake_times) - time.time())
         time.sleep(sleep_for)
 
 
