@@ -1,39 +1,65 @@
 """
-Delta Exchange India - indicator bot
+Delta Exchange India - multi-user indicator bot
 Install:  python -m pip install -r requirements.txt
 Run:      BOT_ENV=test python bot.py or python bot.py for live settings.
 """
-import time, hmac, hashlib, json
+import hashlib
+import hmac
+import json
+import threading
+import time
 from datetime import datetime, timedelta
-import requests
+
 import pandas as pd
+import requests
 
 import config
 import tracker
 from notifications import notify
+from notifications.telegram import commands as tg_commands
+from notifications.telegram import config as tg_config
+from notifications.telegram import get_updates
 from strategies import ema_crossover, supertrend, supertrend_recovery
+from tracker import crypto
 
-TF_SECONDS = {"5s":5,"1m": 60, "3m": 180, "5m": 300, "15m": 900, "30m": 1800,
-              "1h": 3600, "2h": 7200, "4h": 14400, "1d": 86400}
+TF_SECONDS = {
+    "5s": 5, "1m": 60, "3m": 180, "5m": 300, "15m": 900, "30m": 1800,
+    "1h": 3600, "2h": 7200, "4h": 14400, "1d": 86400,
+}
+
+STRATEGIES = {
+    "ema_crossover": ema_crossover,
+    "supertrend": supertrend,
+    "supertrend_recovery": supertrend_recovery,
+}
+REVERSAL_STRATEGIES = {supertrend, supertrend_recovery}
+ERROR_NOTIFY_COOLDOWN = 300
 
 
-def api(method, path, params=None, body=None, auth=False):
+def api(method, path, params=None, body=None, auth=False, creds=None):
     query = ""
     if params:
         query = "?" + "&".join(f"{k}={v}" for k, v in params.items())
     payload = json.dumps(body) if body else ""
     headers = {"User-Agent": "python-bot", "Content-Type": "application/json"}
     if auth:
+        api_key, api_secret = creds if creds is not None else (config.API_KEY, config.API_SECRET)
         ts = str(int(time.time()))
         msg = method + ts + path + query + payload
-        sig = hmac.new(config.API_SECRET.encode(), msg.encode(), hashlib.sha256).hexdigest()
-        headers.update({"api-key": config.API_KEY, "timestamp": ts, "signature": sig})
-    r = requests.request(method, config.BASE_URL + path + query,
-                         data=payload or None, headers=headers, timeout=15)
+        sig = hmac.new(api_secret.encode(), msg.encode(), hashlib.sha256).hexdigest()
+        headers.update({"api-key": api_key, "timestamp": ts, "signature": sig})
+    r = requests.request(
+        method, config.BASE_URL + path + query, data=payload or None, headers=headers, timeout=15
+    )
     data = r.json()
     if not r.ok or data.get("success") is False:
         raise RuntimeError(f"API error {r.status_code}: {data}")
     return data
+
+
+def verify_credentials(api_key, api_secret):
+    """Verify Delta Exchange API key & secret with an authenticated wallet request."""
+    return api("GET", "/v2/wallet/balances", auth=True, creds=(api_key, api_secret))
 
 
 def get_product_info(symbol, fallback_tick=None):
@@ -53,17 +79,20 @@ def get_candles(symbol, timeframe, n=200):
     tf = TF_SECONDS[timeframe]
     end = int(time.time())
     start = end - tf * n
-    res = api("GET", "/v2/history/candles",
-              {"resolution": timeframe, "symbol": symbol, "start": start, "end": end})
+    res = api(
+        "GET",
+        "/v2/history/candles",
+        {"resolution": timeframe, "symbol": symbol, "start": start, "end": end},
+    )
     if not res["result"]:
         return pd.DataFrame()
     df = pd.DataFrame(res["result"]).sort_values("time").reset_index(drop=True)
-    df = df[df["time"] + tf <= end]          # keep CLOSED candles only
+    df = df[df["time"] + tf <= end]  # keep CLOSED candles only
     return df.reset_index(drop=True)
 
 
-def position_size(product_id):
-    res = api("GET", "/v2/positions", {"product_id": product_id}, auth=True)
+def position_size(product_id, creds=None):
+    res = api("GET", "/v2/positions", {"product_id": product_id}, auth=True, creds=creds)
     result = res["result"]
     if isinstance(result, list):
         sizes = [int(row["size"]) for row in result if int(row["product_id"]) == product_id]
@@ -104,9 +133,9 @@ def _fill_price(response, fallback_price):
     return float(fallback_price)
 
 
-def _latest_close_fill_price(product_id, close_side, fallback_price):
+def _latest_close_fill_price(product_id, close_side, fallback_price, creds=None):
     try:
-        res = api("GET", "/v2/fills", {"product_id": product_id, "page_size": 5}, auth=True)
+        res = api("GET", "/v2/fills", {"product_id": product_id, "page_size": 5}, auth=True, creds=creds)
         for fill in res.get("result") or []:
             if fill.get("side") == close_side and fill.get("price"):
                 return float(fill["price"])
@@ -115,7 +144,16 @@ def _latest_close_fill_price(product_id, close_side, fallback_price):
     return float(fallback_price)
 
 
-def _build_close_notification(header, sym_cfg, closed_side, closed_size, exit_price, closed_trade, order_id=None):
+def _build_close_notification(
+    header,
+    sym_cfg,
+    closed_side,
+    closed_size,
+    exit_price,
+    closed_trade,
+    order_id=None,
+    user_id=None,
+):
     lines = [
         f"{header} | {sym_cfg.symbol}",
         f"Closed: {closed_side} | Size: {closed_size}",
@@ -132,7 +170,7 @@ def _build_close_notification(header, sym_cfg, closed_side, closed_size, exit_pr
     if order_id is not None:
         lines.append(f"Order ID: {order_id}")
 
-    summaries = tracker.get_strategy_summary(sym_cfg.strategy)
+    summaries = tracker.get_strategy_summary(sym_cfg.strategy, user_id=user_id)
     if summaries:
         s = summaries[0]
         lines.append(
@@ -143,7 +181,7 @@ def _build_close_notification(header, sym_cfg, closed_side, closed_size, exit_pr
     return "\n".join(lines)
 
 
-def place_order(product_id, side, price, sym_cfg, tick):
+def place_order(product_id, side, price, sym_cfg, tick, creds=None):
     body = {
         "product_id": product_id,
         "size": sym_cfg.size,
@@ -160,7 +198,7 @@ def place_order(product_id, side, price, sym_cfg, tick):
         tp = price * (1 + sym_cfg.tp_pct) if side == "buy" else price * (1 - sym_cfg.tp_pct)
         tp_price = str(rt(tp, tick))
         body["bracket_take_profit_price"] = tp_price
-    response = api("POST", "/v2/orders", body=body, auth=True)
+    response = api("POST", "/v2/orders", body=body, auth=True, creds=creds)
     return response, sl_price, tp_price
 
 
@@ -173,28 +211,39 @@ def execute_signal(
     reverse_position=False,
     known_size=None,
     contract_value=1.0,
+    creds=None,
+    user_id=0,
+    chat_id=None,
 ):
-    size = position_size(product_id) if known_size is None else known_size
+    size = position_size(product_id, creds=creds) if known_size is None else known_size
     if size:
         opposite = (size > 0 and side == "sell") or (size < 0 and side == "buy")
         if not reverse_position or not opposite:
             print(f"[{sym_cfg.symbol}] Position already open, skipping.")
             return size
 
-        close_order = api("POST", "/v2/orders", body={
-            "product_id": product_id,
-            "size": abs(size),
-            "side": side,
-            "order_type": "market_order",
-            "reduce_only": True,
-        }, auth=True)
+        close_order = api(
+            "POST",
+            "/v2/orders",
+            body={
+                "product_id": product_id,
+                "size": abs(size),
+                "side": side,
+                "order_type": "market_order",
+                "reduce_only": True,
+            },
+            auth=True,
+            creds=creds,
+        )
         print(f"[{sym_cfg.symbol}] Close order:", close_order)
         for _ in range(10):
-            if position_size(product_id) == 0:
+            if position_size(product_id, creds=creds) == 0:
                 break
             time.sleep(1)
         else:
-            raise RuntimeError(f"[{sym_cfg.symbol}] Position closure could not be confirmed. Reversal entry skipped.")
+            raise RuntimeError(
+                f"[{sym_cfg.symbol}] Position closure could not be confirmed. Reversal entry skipped."
+            )
 
         close_id = _order_id(close_order)
         exit_price = _fill_price(close_order, price)
@@ -203,18 +252,23 @@ def execute_signal(
             exit_price,
             close_reason="reversal",
             order_id=close_id,
+            user_id=user_id,
         )
-        notify(_build_close_notification(
-            "POSITION CLOSED (REVERSAL)",
-            sym_cfg,
-            _side_label(size),
-            abs(size),
-            exit_price,
-            closed_trade,
-            order_id=close_id,
-        ))
+        notify(
+            _build_close_notification(
+                "POSITION CLOSED (REVERSAL)",
+                sym_cfg,
+                _side_label(size),
+                abs(size),
+                exit_price,
+                closed_trade,
+                order_id=close_id,
+                user_id=user_id,
+            ),
+            chat_id=chat_id,
+        )
 
-    order_res, sl_price, tp_price = place_order(product_id, side, price, sym_cfg, tick)
+    order_res, sl_price, tp_price = place_order(product_id, side, price, sym_cfg, tick, creds=creds)
     print(f"[{sym_cfg.symbol}] Order:", order_res)
     order_id = _order_id(order_res)
     entry_price = _fill_price(order_res, price)
@@ -227,6 +281,7 @@ def execute_signal(
         entry_price,
         contract_value=contract_value,
         order_id=order_id,
+        user_id=user_id,
     )
     order_lines = [
         f"ORDER OPENED | {sym_cfg.symbol}",
@@ -237,19 +292,8 @@ def execute_signal(
     ]
     if order_id is not None:
         order_lines.append(f"Order ID: {order_id}")
-    notify("\n".join(order_lines))
+    notify("\n".join(order_lines), chat_id=chat_id)
     return sym_cfg.size if side == "buy" else -sym_cfg.size
-
-
-STRATEGIES = {
-    "ema_crossover": ema_crossover,
-    "supertrend": supertrend,
-    "supertrend_recovery": supertrend_recovery,
-}
-REVERSAL_STRATEGIES = {supertrend, supertrend_recovery}
-
-
-ERROR_NOTIFY_COOLDOWN = 300
 
 
 def next_run_time(tf, now=None):
@@ -257,108 +301,157 @@ def next_run_time(tf, now=None):
     return current + (tf - (current % tf) + 3)
 
 
-def build_symbol_states():
-    states = []
-    for sym_cfg in config.SYMBOLS:
-        strategy = STRATEGIES.get(sym_cfg.strategy)
-        if strategy is None:
-            raise ValueError(
-                f"Unknown strategy {sym_cfg.strategy!r} for {sym_cfg.symbol}. "
-                f"Choose from {', '.join(STRATEGIES)}."
-            )
-        if sym_cfg.timeframe not in TF_SECONDS:
-            raise ValueError(
-                f"Unsupported timeframe {sym_cfg.timeframe!r} for {sym_cfg.symbol}. "
-                f"Choose from {', '.join(TF_SECONDS)}."
-            )
-        pid, tick, contract_value = get_product_info(sym_cfg.symbol, sym_cfg.tick)
-        initial_size = position_size(pid) if not config.DRY_RUN else None
-        states.append({
-            "cfg": sym_cfg,
-            "strategy": strategy,
-            "tf": TF_SECONDS[sym_cfg.timeframe],
-            "product_id": pid,
-            "tick": tick,
-            "contract_value": contract_value,
-            "last_candle": None,
-            "last_price": None,
-            "last_position_size": initial_size,
-            "last_error": None,
-            "last_error_at": 0.0,
-            "next_run": 0.0,
-        })
-    return states
-
-
-def run_symbol_step(state):
-    cfg = state["cfg"]
-    df = get_candles(cfg.symbol, cfg.timeframe)
-    if df.empty:
-        return
-    candle = df["time"].iloc[-1]
-    if state["last_candle"] is not None and candle <= state["last_candle"]:
-        return
-
-    state["last_candle"] = candle
-    price = float(df["close"].iloc[-1])
-    state["last_price"] = price
-
-    current_size = None
-    if not config.DRY_RUN:
-        current_size = position_size(state["product_id"])
-        prev_size = state["last_position_size"]
-        if prev_size and current_size == 0:
-            close_side = "sell" if prev_size > 0 else "buy"
-            exit_price = _latest_close_fill_price(state["product_id"], close_side, price)
-            closed_trade = tracker.record_close(
-                cfg.symbol,
-                exit_price,
-                close_reason="sl_tp_manual",
-            )
-            notify(_build_close_notification(
-                "POSITION CLOSED (SL/TP/MANUAL)",
-                cfg,
-                _side_label(prev_size),
-                abs(prev_size),
-                exit_price,
-                closed_trade,
-            ))
-        state["last_position_size"] = current_size
-
-    signal = state["strategy"].get_signal(df)
-    print(
-        time.strftime("%H:%M:%S"),
-        f"[{cfg.symbol} {cfg.timeframe} {cfg.strategy}] close={price} signal={signal}",
+def _sub_to_symbol_config(sub):
+    return config.SymbolConfig(
+        symbol=sub["symbol"],
+        strategy=sub["strategy"],
+        timeframe=sub["timeframe"],
+        size=int(sub["size"]),
+        sl_pct=sub["sl_pct"],
+        tp_pct=sub["tp_pct"],
+        tick=sub["tick"],
     )
-    if signal and not config.DRY_RUN:
-        state["last_position_size"] = execute_signal(
-            state["product_id"],
-            signal,
-            price,
-            cfg,
-            state["tick"],
-            reverse_position=state["strategy"] in REVERSAL_STRATEGIES,
-            known_size=current_size,
-            contract_value=state["contract_value"],
-        )
 
 
-def _notify_error(state, error):
-    cfg = state["cfg"]
+def _get_cached_product(symbol, product_cache, fallback_tick=None):
+    if symbol not in product_cache:
+        product_cache[symbol] = get_product_info(symbol, fallback_tick)
+    return product_cache[symbol]
+
+
+def _notify_sub_error(sub, error):
     message = str(error)
     now = time.time()
     if (
-        state["last_error"] == message
-        and now - state["last_error_at"] < ERROR_NOTIFY_COOLDOWN
+        sub.get("last_error") == message
+        and now - float(sub.get("last_error_at") or 0.0) < ERROR_NOTIFY_COOLDOWN
     ):
         return
-    state["last_error"] = message
-    state["last_error_at"] = now
-    notify("\n".join([
-        f"BOT ERROR | {cfg.symbol}",
-        f"Strategy: {cfg.strategy} ({cfg.timeframe})",
-        f"Error: {message}",
-    ]))
+    tracker.update_subscription_state(sub["id"], last_error=message, last_error_at=now)
+    notify(
+        "\n".join([
+            f"BOT ERROR | {sub['symbol']}",
+            f"Strategy: {sub['strategy']} ({sub['timeframe']})",
+            f"Error: {message}",
+        ]),
+        chat_id=sub["telegram_chat_id"],
+    )
+
+
+def _run_subscription_for_candle(sub, signal, price, product_info):
+    pid, tick, contract_value = product_info
+    sym_cfg = _sub_to_symbol_config(sub)
+    strategy = STRATEGIES[sym_cfg.strategy]
+    creds = (sub["api_key"], crypto.decrypt_secret(sub["api_secret_enc"]))
+    chat_id = sub["telegram_chat_id"]
+    user_id = sub["user_id"]
+
+    prev_size = sub.get("last_position_size")
+    current_size = None
+
+    if not config.DRY_RUN:
+        current_size = position_size(pid, creds=creds)
+        if prev_size is not None and prev_size != 0 and current_size == 0:
+            close_side = "sell" if prev_size > 0 else "buy"
+            exit_price = _latest_close_fill_price(pid, close_side, price, creds=creds)
+            closed_trade = tracker.record_close(
+                sym_cfg.symbol,
+                exit_price,
+                close_reason="sl_tp_manual",
+                user_id=user_id,
+            )
+            notify(
+                _build_close_notification(
+                    "POSITION CLOSED (SL/TP/MANUAL)",
+                    sym_cfg,
+                    _side_label(prev_size),
+                    abs(prev_size),
+                    exit_price,
+                    closed_trade,
+                    user_id=user_id,
+                ),
+                chat_id=chat_id,
+            )
+        new_size = current_size
+        if signal:
+            new_size = execute_signal(
+                pid,
+                signal,
+                price,
+                sym_cfg,
+                tick,
+                reverse_position=strategy in REVERSAL_STRATEGIES,
+                known_size=current_size,
+                contract_value=contract_value,
+                creds=creds,
+                user_id=user_id,
+                chat_id=chat_id,
+            )
+        tracker.update_subscription_state(
+            sub["id"],
+            last_position_size=new_size,
+            last_error=None,
+        )
+    else:
+        tracker.update_subscription_state(sub["id"], last_error=None)
+
+
+def _run_stream_step(symbol, timeframe, stream_state, subs, product_cache):
+    df = get_candles(symbol, timeframe)
+    if df.empty:
+        return
+    candle = df["time"].iloc[-1]
+    if stream_state["last_candle"] is not None and candle <= stream_state["last_candle"]:
+        return
+
+    stream_state["last_candle"] = candle
+    price = float(df["close"].iloc[-1])
+    stream_state["last_price"] = price
+
+    # Compute each needed strategy signal once for this closed candle.
+    signals = {}
+    for sub in subs:
+        strat_name = sub["strategy"]
+        if strat_name not in signals:
+            strategy = STRATEGIES.get(strat_name)
+            if strategy is None:
+                continue
+            signals[strat_name] = strategy.get_signal(df)
+
+    for strat_name, sig in signals.items():
+        print(
+            time.strftime("%H:%M:%S"),
+            f"[{symbol} {timeframe} {strat_name}] close={price} signal={sig}",
+        )
+
+    for sub in subs:
+        strat_name = sub["strategy"]
+        if strat_name not in signals:
+            continue
+        try:
+            product_info = _get_cached_product(symbol, product_cache, sub.get("tick"))
+            _run_subscription_for_candle(sub, signals[strat_name], price, product_info)
+        except Exception as exc:
+            print(f"[user={sub['user_id']} {symbol}] Error:", exc)
+            _notify_sub_error(sub, exc)
+
+
+def _run_dry_fallback_step(sym_cfg, stream_state):
+    df = get_candles(sym_cfg.symbol, sym_cfg.timeframe)
+    if df.empty:
+        return
+    candle = df["time"].iloc[-1]
+    if stream_state["last_candle"] is not None and candle <= stream_state["last_candle"]:
+        return
+    stream_state["last_candle"] = candle
+    price = float(df["close"].iloc[-1])
+    stream_state["last_price"] = price
+    strategy = STRATEGIES[sym_cfg.strategy]
+    sig = strategy.get_signal(df)
+    print(
+        time.strftime("%H:%M:%S"),
+        f"[{sym_cfg.symbol} {sym_cfg.timeframe} {sym_cfg.strategy}] close={price} signal={sig}",
+    )
 
 
 def _daily_report_enabled():
@@ -385,22 +478,51 @@ def _next_daily_report_ts(hour, minute, now=None):
     return target.timestamp()
 
 
+def _telegram_poller_loop(latest_prices, wake_event):
+    raw_offset = tracker.get_meta("tg_update_offset")
+    offset = int(raw_offset) if raw_offset else None
+    while True:
+        try:
+            updates = get_updates(offset=offset, timeout=25)
+            for upd in updates:
+                offset = upd["update_id"] + 1
+                tg_commands.handle_update(
+                    upd,
+                    verify_creds_fn=verify_credentials,
+                    product_fn=get_product_info,
+                    strategies=STRATEGIES,
+                    timeframes=TF_SECONDS,
+                    open_prices_fn=lambda: dict(latest_prices),
+                    on_change_fn=wake_event.set,
+                )
+                tracker.set_meta("tg_update_offset", offset)
+        except Exception as exc:
+            print("[telegram-poller] Error:", exc)
+            time.sleep(5)
+
+
 def main():
     tracker.init_db()
-    states = build_symbol_states()
-    print(f"Bot started | DRY_RUN={config.DRY_RUN} | {config.BASE_URL}")
-    startup_lines = [f"BOT STARTED | DRY_RUN={config.DRY_RUN}"]
-    for state in states:
-        cfg = state["cfg"]
-        print(
-            f"  - {cfg.symbol}: timeframe={cfg.timeframe} strategy={cfg.strategy} "
-            f"size={cfg.size} sl={cfg.sl_pct} tp={cfg.tp_pct} "
-            f"tick={state['tick']} contract_value={state['contract_value']} product_id={state['product_id']}"
+    tracker.seed_default_user_from_env()
+
+    product_cache = {}
+    stream_states = {}
+    latest_prices = {}
+    wake_event = threading.Event()
+
+    if tg_config.ENABLED and tg_config.BOT_TOKEN:
+        poller = threading.Thread(
+            target=_telegram_poller_loop,
+            args=(latest_prices, wake_event),
+            daemon=True,
         )
-        startup_lines.append(
-            f"- {cfg.symbol}: {cfg.strategy} ({cfg.timeframe}) size={cfg.size}"
-        )
-    notify("\n".join(startup_lines))
+        poller.start()
+        print("Telegram command listener started.")
+
+    subs = tracker.get_active_subscriptions()
+    print(f"Bot started | DRY_RUN={config.DRY_RUN} | {config.BASE_URL} | active_subscriptions={len(subs)}")
+    if tg_config.CHAT_ID:
+        notify(f"BOT STARTED | DRY_RUN={config.DRY_RUN} | Active subscriptions: {len(subs)}")
 
     daily_enabled = _daily_report_enabled()
     report_hour, report_minute = _daily_report_hhmm()
@@ -408,31 +530,73 @@ def main():
 
     while True:
         now = time.time()
-        for state in states:
-            if now < state["next_run"]:
-                continue
-            try:
-                run_symbol_step(state)
-                state["last_error"] = None
-            except Exception as e:
-                print(f"[{state['cfg'].symbol}] Error:", e)
-                _notify_error(state, e)
-            state["next_run"] = next_run_time(state["tf"])
+        subs = tracker.get_active_subscriptions()
+
+        if subs:
+            grouped = {}
+            for sub in subs:
+                if sub["strategy"] not in STRATEGIES or sub["timeframe"] not in TF_SECONDS:
+                    continue
+                grouped.setdefault((sub["symbol"], sub["timeframe"]), []).append(sub)
+
+            for key in list(stream_states):
+                if key not in grouped:
+                    del stream_states[key]
+
+            for (symbol, timeframe), group_subs in grouped.items():
+                st = stream_states.setdefault(
+                    (symbol, timeframe),
+                    {"last_candle": None, "last_price": None, "next_run": 0.0},
+                )
+                if now < st["next_run"]:
+                    continue
+                try:
+                    _run_stream_step(symbol, timeframe, st, group_subs, product_cache)
+                    if st["last_price"] is not None:
+                        latest_prices[symbol] = st["last_price"]
+                except Exception as exc:
+                    print(f"[{symbol} {timeframe}] Market Error:", exc)
+                st["next_run"] = next_run_time(TF_SECONDS[timeframe])
+        elif config.DRY_RUN:
+            # Dry-run fallback using .env/.env.test SYMBOLS when no DB subscriptions exist yet.
+            for sym_cfg in config.SYMBOLS:
+                if sym_cfg.strategy not in STRATEGIES or sym_cfg.timeframe not in TF_SECONDS:
+                    continue
+                key = (sym_cfg.symbol, sym_cfg.timeframe)
+                st = stream_states.setdefault(
+                    key,
+                    {"last_candle": None, "last_price": None, "next_run": 0.0},
+                )
+                if now < st["next_run"]:
+                    continue
+                try:
+                    _run_dry_fallback_step(sym_cfg, st)
+                    if st["last_price"] is not None:
+                        latest_prices[sym_cfg.symbol] = st["last_price"]
+                except Exception as exc:
+                    print(f"[{sym_cfg.symbol}] Error:", exc)
+                st["next_run"] = next_run_time(TF_SECONDS[sym_cfg.timeframe])
 
         if daily_enabled and time.time() >= next_report_at:
-            open_prices = {
-                s["cfg"].symbol: s["last_price"]
-                for s in states
-                if s.get("last_price") is not None
-            }
-            notify(tracker.format_daily_report(open_prices=open_prices))
+            for user in tracker.list_users():
+                has_subs = bool(tracker.get_user_subscriptions(user["id"]))
+                has_trades = bool(tracker.get_closed_trades(user_id=user["id"]))
+                if user.get("api_key") or has_subs or has_trades:
+                    notify(
+                        tracker.format_daily_report(
+                            open_prices=dict(latest_prices),
+                            user_id=user["id"],
+                        ),
+                        chat_id=user["telegram_chat_id"],
+                    )
             next_report_at = _next_daily_report_ts(report_hour, report_minute, now=time.time() + 60)
 
-        wake_times = [state["next_run"] for state in states]
+        wake_times = [st["next_run"] for st in stream_states.values() if st["next_run"] > 0]
         if next_report_at is not None:
             wake_times.append(next_report_at)
-        sleep_for = max(1.0, min(wake_times) - time.time())
-        time.sleep(sleep_for)
+        sleep_for = max(1.0, min(wake_times) - time.time()) if wake_times else 10.0
+        wake_event.wait(timeout=sleep_for)
+        wake_event.clear()
 
 
 if __name__ == "__main__":

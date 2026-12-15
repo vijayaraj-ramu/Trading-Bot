@@ -1,1 +1,1 @@
-from .notifier import is_configured, send_message
+from .notifier import delete_message, get_updates, is_configured, send_message

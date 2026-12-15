@@ -1,13 +1,49 @@
-"""SQLite trade persistence and day-wise / strategy P&L reporting."""
+"""SQLite multi-user, subscription, and trade P&L persistence."""
 
 import sqlite3
+import threading
 from datetime import date, datetime
 
-from . import config
+import config as app_config
+from . import config, crypto
+
+_DB_LOCK = threading.RLock()
 
 SCHEMA_SQL = """
+CREATE TABLE IF NOT EXISTS users (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    telegram_chat_id TEXT NOT NULL UNIQUE,
+    telegram_username TEXT,
+    first_name TEXT,
+    api_key TEXT,
+    api_secret_enc TEXT,
+    is_active INTEGER NOT NULL DEFAULT 1,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS subscriptions (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    symbol TEXT NOT NULL,
+    strategy TEXT NOT NULL,
+    timeframe TEXT NOT NULL,
+    size INTEGER NOT NULL,
+    sl_pct REAL,
+    tp_pct REAL,
+    tick REAL,
+    is_active INTEGER NOT NULL DEFAULT 1,
+    last_position_size INTEGER,
+    last_error TEXT,
+    last_error_at REAL NOT NULL DEFAULT 0.0,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    UNIQUE(user_id, symbol)
+);
+
 CREATE TABLE IF NOT EXISTS trades (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
+    user_id INTEGER NOT NULL DEFAULT 0,
     symbol TEXT NOT NULL,
     strategy TEXT NOT NULL,
     timeframe TEXT NOT NULL,
@@ -25,8 +61,15 @@ CREATE TABLE IF NOT EXISTS trades (
     status TEXT NOT NULL DEFAULT 'open',
     closed_at TEXT
 );
+
+CREATE TABLE IF NOT EXISTS bot_meta (
+    key TEXT PRIMARY KEY,
+    value TEXT
+);
+
 CREATE INDEX IF NOT EXISTS idx_trades_status ON trades (status);
 CREATE INDEX IF NOT EXISTS idx_trades_strategy ON trades (strategy, status);
+CREATE INDEX IF NOT EXISTS idx_subs_active ON subscriptions (is_active, symbol, timeframe);
 """
 
 COIN_ALIASES = {
@@ -41,8 +84,10 @@ COIN_ALIASES = {
 
 def _connect():
     config.DB_PATH.parent.mkdir(parents=True, exist_ok=True)
-    conn = sqlite3.connect(config.DB_PATH)
+    conn = sqlite3.connect(config.DB_PATH, check_same_thread=False)
     conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA journal_mode=WAL")
+    conn.execute("PRAGMA foreign_keys=ON")
     return conn
 
 
@@ -68,37 +113,322 @@ def _coin_label(symbol):
 
 
 def init_db():
-    """Create the trades table and indexes if they do not exist."""
-    with _connect() as conn:
+    """Create tables/indexes and migrate existing trades schema if needed."""
+    with _DB_LOCK, _connect() as conn:
         conn.executescript(SCHEMA_SQL)
+        cols = {
+            row["name"]
+            for row in conn.execute("PRAGMA table_info(trades)").fetchall()
+        }
+        if "user_id" not in cols:
+            conn.execute("ALTER TABLE trades ADD COLUMN user_id INTEGER NOT NULL DEFAULT 0")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_trades_user ON trades (user_id, status)")
 
 
-def get_open_trade(symbol):
-    """Return the latest open trade dict for a symbol, or None."""
+def get_meta(key):
     init_db()
-    with _connect() as conn:
-        row = conn.execute(
+    with _DB_LOCK, _connect() as conn:
+        row = conn.execute("SELECT value FROM bot_meta WHERE key = ?", (key,)).fetchone()
+    return row["value"] if row else None
+
+
+def set_meta(key, value):
+    init_db()
+    with _DB_LOCK, _connect() as conn:
+        conn.execute(
             """
-            SELECT * FROM trades
-            WHERE symbol = ? AND status = 'open'
-            ORDER BY id DESC
-            LIMIT 1
+            INSERT INTO bot_meta (key, value) VALUES (?, ?)
+            ON CONFLICT(key) DO UPDATE SET value = excluded.value
             """,
-            (symbol,),
+            (key, str(value)),
+        )
+
+
+def ensure_user(chat_id, username=None, first_name=None):
+    """Register or update a Telegram user and return their row dict."""
+    init_db()
+    chat_key = str(chat_id)
+    now = _now_iso()
+    with _DB_LOCK, _connect() as conn:
+        row = conn.execute(
+            "SELECT * FROM users WHERE telegram_chat_id = ?",
+            (chat_key,),
+        ).fetchone()
+        if row is None:
+            conn.execute(
+                """
+                INSERT INTO users (
+                    telegram_chat_id, telegram_username, first_name, is_active, created_at, updated_at
+                )
+                VALUES (?, ?, ?, 1, ?, ?)
+                """,
+                (chat_key, username, first_name, now, now),
+            )
+        else:
+            conn.execute(
+                """
+                UPDATE users
+                SET telegram_username = COALESCE(?, telegram_username),
+                    first_name = COALESCE(?, first_name),
+                    updated_at = ?
+                WHERE telegram_chat_id = ?
+                """,
+                (username, first_name, now, chat_key),
+            )
+        updated = conn.execute(
+            "SELECT * FROM users WHERE telegram_chat_id = ?",
+            (chat_key,),
+        ).fetchone()
+    return dict(updated)
+
+
+def get_user_by_chat_id(chat_id):
+    init_db()
+    with _DB_LOCK, _connect() as conn:
+        row = conn.execute(
+            "SELECT * FROM users WHERE telegram_chat_id = ?",
+            (str(chat_id),),
         ).fetchone()
     return dict(row) if row else None
 
 
-def get_open_trades():
-    """Return all currently open trade dicts ordered by oldest first."""
+def list_users():
     init_db()
-    with _connect() as conn:
+    with _DB_LOCK, _connect() as conn:
+        rows = conn.execute("SELECT * FROM users ORDER BY id ASC").fetchall()
+    return [dict(row) for row in rows]
+
+
+def set_user_credentials(chat_id, api_key, api_secret):
+    """Encrypt and store Delta API credentials for a Telegram user."""
+    user = ensure_user(chat_id)
+    enc_secret = crypto.encrypt_secret(api_secret)
+    now = _now_iso()
+    with _DB_LOCK, _connect() as conn:
+        conn.execute(
+            """
+            UPDATE users
+            SET api_key = ?, api_secret_enc = ?, is_active = 1, updated_at = ?
+            WHERE id = ?
+            """,
+            (api_key, enc_secret, now, user["id"]),
+        )
+    return get_user_by_chat_id(chat_id)
+
+
+def clear_user_credentials(chat_id):
+    """Remove stored Delta API credentials and pause trading for the user."""
+    user = get_user_by_chat_id(chat_id)
+    if not user:
+        return None
+    now = _now_iso()
+    with _DB_LOCK, _connect() as conn:
+        conn.execute(
+            """
+            UPDATE users
+            SET api_key = NULL, api_secret_enc = NULL, is_active = 0, updated_at = ?
+            WHERE id = ?
+            """,
+            (now, user["id"]),
+        )
+    return get_user_by_chat_id(chat_id)
+
+
+def set_user_active(chat_id, active):
+    user = ensure_user(chat_id)
+    now = _now_iso()
+    with _DB_LOCK, _connect() as conn:
+        conn.execute(
+            "UPDATE users SET is_active = ?, updated_at = ? WHERE id = ?",
+            (1 if active else 0, now, user["id"]),
+        )
+    return get_user_by_chat_id(chat_id)
+
+
+def upsert_subscription(
+    user_id,
+    symbol,
+    strategy,
+    timeframe,
+    size,
+    sl_pct=None,
+    tp_pct=None,
+    tick=None,
+):
+    """Create or update a user's strategy configuration for a symbol."""
+    init_db()
+    now = _now_iso()
+    with _DB_LOCK, _connect() as conn:
+        conn.execute(
+            """
+            INSERT INTO subscriptions (
+                user_id, symbol, strategy, timeframe, size, sl_pct, tp_pct, tick,
+                is_active, created_at, updated_at
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)
+            ON CONFLICT(user_id, symbol) DO UPDATE SET
+                strategy = excluded.strategy,
+                timeframe = excluded.timeframe,
+                size = excluded.size,
+                sl_pct = excluded.sl_pct,
+                tp_pct = excluded.tp_pct,
+                tick = COALESCE(excluded.tick, subscriptions.tick),
+                is_active = 1,
+                updated_at = excluded.updated_at
+            """,
+            (user_id, symbol, strategy, timeframe, int(size), sl_pct, tp_pct, tick, now, now),
+        )
+        row = conn.execute(
+            "SELECT * FROM subscriptions WHERE user_id = ? AND symbol = ?",
+            (user_id, symbol),
+        ).fetchone()
+    return dict(row)
+
+
+def remove_subscription(user_id, symbol):
+    init_db()
+    with _DB_LOCK, _connect() as conn:
+        cur = conn.execute(
+            "DELETE FROM subscriptions WHERE user_id = ? AND symbol = ?",
+            (user_id, symbol),
+        )
+    return cur.rowcount > 0
+
+
+def get_user_subscriptions(user_id, active_only=False):
+    init_db()
+    where = "WHERE user_id = ? AND is_active = 1" if active_only else "WHERE user_id = ?"
+    with _DB_LOCK, _connect() as conn:
+        rows = conn.execute(
+            f"SELECT * FROM subscriptions {where} ORDER BY symbol ASC",
+            (user_id,),
+        ).fetchall()
+    return [dict(row) for row in rows]
+
+
+def get_active_subscriptions():
+    """Return all active subscriptions joined with user credentials and chat ID."""
+    init_db()
+    with _DB_LOCK, _connect() as conn:
         rows = conn.execute(
             """
-            SELECT * FROM trades
-            WHERE status = 'open'
-            ORDER BY id ASC
+            SELECT
+                s.*,
+                u.telegram_chat_id,
+                u.api_key,
+                u.api_secret_enc
+            FROM subscriptions s
+            JOIN users u ON u.id = s.user_id
+            WHERE s.is_active = 1
+              AND u.is_active = 1
+              AND u.api_key IS NOT NULL
+              AND u.api_key != ''
+              AND u.api_secret_enc IS NOT NULL
+              AND u.api_secret_enc != ''
+            ORDER BY s.symbol ASC, s.timeframe ASC, u.id ASC
             """
+        ).fetchall()
+    return [dict(row) for row in rows]
+
+
+_UNSET = object()
+
+
+def update_subscription_state(
+    sub_id,
+    last_position_size=_UNSET,
+    last_error=_UNSET,
+    last_error_at=_UNSET,
+):
+    """Persist runtime position/error state for a subscription."""
+    updates = []
+    params = []
+    if last_position_size is not _UNSET:
+        updates.append("last_position_size = ?")
+        params.append(last_position_size)
+    if last_error is not _UNSET:
+        updates.append("last_error = ?")
+        params.append(last_error)
+    if last_error_at is not _UNSET:
+        updates.append("last_error_at = ?")
+        params.append(float(last_error_at))
+    if not updates:
+        return
+    params.append(sub_id)
+    with _DB_LOCK, _connect() as conn:
+        conn.execute(
+            f"UPDATE subscriptions SET {', '.join(updates)} WHERE id = ?",
+            tuple(params),
+        )
+
+
+def seed_default_user_from_env():
+    """Seed the initial owner user from .env once when the users table is empty."""
+    init_db()
+    with _DB_LOCK, _connect() as conn:
+        existing = conn.execute("SELECT COUNT(*) AS cnt FROM users").fetchone()["cnt"]
+        if existing > 0:
+            return False
+
+    chat_id = app_config.read_optional_str("TELEGRAM_CHAT_ID")
+    if not (chat_id and app_config.API_KEY and app_config.API_SECRET):
+        return False
+
+    user = set_user_credentials(chat_id, app_config.API_KEY, app_config.API_SECRET)
+    for sym_cfg in app_config.SYMBOLS:
+        upsert_subscription(
+            user["id"],
+            sym_cfg.symbol,
+            sym_cfg.strategy,
+            sym_cfg.timeframe,
+            sym_cfg.size,
+            sl_pct=sym_cfg.sl_pct,
+            tp_pct=sym_cfg.tp_pct,
+            tick=sym_cfg.tick,
+        )
+    # Assign any legacy user_id=0 trades created before multi-user migration to this owner.
+    with _DB_LOCK, _connect() as conn:
+        conn.execute("UPDATE trades SET user_id = ? WHERE user_id = 0", (user["id"],))
+    return True
+
+
+def get_open_trade(symbol, user_id=None):
+    """Return the latest open trade dict for a symbol (and optional user_id), or None."""
+    init_db()
+    where = ["symbol = ?", "status = 'open'"]
+    params = [symbol]
+    if user_id is not None:
+        where.append("user_id = ?")
+        params.append(user_id)
+    with _DB_LOCK, _connect() as conn:
+        row = conn.execute(
+            f"""
+            SELECT * FROM trades
+            WHERE {' AND '.join(where)}
+            ORDER BY id DESC
+            LIMIT 1
+            """,
+            tuple(params),
+        ).fetchone()
+    return dict(row) if row else None
+
+
+def get_open_trades(user_id=None):
+    """Return currently open trade dicts ordered by oldest first."""
+    init_db()
+    where = ["status = 'open'"]
+    params = []
+    if user_id is not None:
+        where.append("user_id = ?")
+        params.append(user_id)
+    with _DB_LOCK, _connect() as conn:
+        rows = conn.execute(
+            f"""
+            SELECT * FROM trades
+            WHERE {' AND '.join(where)}
+            ORDER BY id ASC
+            """,
+            tuple(params),
         ).fetchall()
     return [dict(row) for row in rows]
 
@@ -120,29 +450,31 @@ def record_open(
     entry_price,
     contract_value=1.0,
     order_id=None,
+    user_id=0,
 ):
-    """Record a newly opened trade; close any stale open row for the symbol first."""
+    """Record a newly opened trade; close any stale open row for the user+symbol first."""
     init_db()
     now = _now_iso()
     order_id_str = str(order_id) if order_id is not None else None
-    with _connect() as conn:
+    with _DB_LOCK, _connect() as conn:
         conn.execute(
             """
             UPDATE trades
             SET status = 'closed', close_reason = 'superseded', closed_at = ?
-            WHERE symbol = ? AND status = 'open'
+            WHERE user_id = ? AND symbol = ? AND status = 'open'
             """,
-            (now, symbol),
+            (now, user_id, symbol),
         )
         cur = conn.execute(
             """
             INSERT INTO trades (
-                symbol, strategy, timeframe, side, size, contract_value,
+                user_id, symbol, strategy, timeframe, side, size, contract_value,
                 entry_price, entry_order_id, opened_at, status
             )
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'open')
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'open')
             """,
             (
+                user_id,
                 symbol,
                 strategy,
                 timeframe,
@@ -157,22 +489,28 @@ def record_open(
         return cur.lastrowid
 
 
-def record_close(symbol, exit_price, close_reason="closed", order_id=None):
-    """Close the latest open trade for symbol and compute realized P&L."""
+def record_close(symbol, exit_price, close_reason="closed", order_id=None, user_id=None):
+    """Close the latest open trade for symbol (and user_id) and compute realized P&L."""
     init_db()
     now = _now_iso()
     exit_val = float(exit_price)
     order_id_str = str(order_id) if order_id is not None else None
 
-    with _connect() as conn:
+    where = ["symbol = ?", "status = 'open'"]
+    params = [symbol]
+    if user_id is not None:
+        where.append("user_id = ?")
+        params.append(user_id)
+
+    with _DB_LOCK, _connect() as conn:
         row = conn.execute(
-            """
+            f"""
             SELECT * FROM trades
-            WHERE symbol = ? AND status = 'open'
+            WHERE {' AND '.join(where)}
             ORDER BY id DESC
             LIMIT 1
             """,
-            (symbol,),
+            tuple(params),
         ).fetchone()
         if row is None:
             return None
@@ -208,7 +546,7 @@ def record_close(symbol, exit_price, close_reason="closed", order_id=None):
         return updated
 
 
-def get_closed_trades(strategy=None):
+def get_closed_trades(strategy=None, user_id=None):
     """Return all closed trades with valid realized P&L."""
     init_db()
     where_parts = ["status = 'closed'", "pnl IS NOT NULL"]
@@ -216,8 +554,11 @@ def get_closed_trades(strategy=None):
     if strategy:
         where_parts.append("strategy = ?")
         params.append(strategy)
+    if user_id is not None:
+        where_parts.append("user_id = ?")
+        params.append(user_id)
 
-    with _connect() as conn:
+    with _DB_LOCK, _connect() as conn:
         rows = conn.execute(
             f"""
             SELECT * FROM trades
@@ -229,16 +570,23 @@ def get_closed_trades(strategy=None):
     return [dict(row) for row in rows]
 
 
-def count_opened_on(target_date, strategy=None):
+def count_opened_on(target_date, strategy=None, user_id=None):
     """Return number of trades opened on target_date in local time."""
     init_db()
-    where_clause = "WHERE strategy = ?" if strategy else ""
-    params = (strategy,) if strategy else ()
+    where_parts = []
+    params = []
+    if strategy:
+        where_parts.append("strategy = ?")
+        params.append(strategy)
+    if user_id is not None:
+        where_parts.append("user_id = ?")
+        params.append(user_id)
+    where_clause = f"WHERE {' AND '.join(where_parts)}" if where_parts else ""
 
-    with _connect() as conn:
+    with _DB_LOCK, _connect() as conn:
         rows = conn.execute(
             f"SELECT opened_at FROM trades {where_clause}",
-            params,
+            tuple(params),
         ).fetchall()
 
     count = 0
@@ -249,13 +597,20 @@ def count_opened_on(target_date, strategy=None):
     return count
 
 
-def get_strategy_summary(strategy=None):
+def get_strategy_summary(strategy=None, user_id=None):
     """Return closed-trade counts, wins/losses, win rate, and net P&L by strategy."""
     init_db()
-    where_clause = "WHERE strategy = ?" if strategy else ""
-    params = (strategy,) if strategy else ()
+    where_parts = []
+    params = []
+    if strategy:
+        where_parts.append("strategy = ?")
+        params.append(strategy)
+    if user_id is not None:
+        where_parts.append("user_id = ?")
+        params.append(user_id)
+    where_clause = f"WHERE {' AND '.join(where_parts)}" if where_parts else ""
 
-    with _connect() as conn:
+    with _DB_LOCK, _connect() as conn:
         rows = conn.execute(
             f"""
             SELECT
@@ -271,7 +626,7 @@ def get_strategy_summary(strategy=None):
             GROUP BY strategy
             ORDER BY total_pnl DESC, strategy ASC
             """,
-            params,
+            tuple(params),
         ).fetchall()
 
     results = []
@@ -297,13 +652,20 @@ def get_strategy_summary(strategy=None):
     return results
 
 
-def get_symbol_summary(strategy=None):
+def get_symbol_summary(strategy=None, user_id=None):
     """Return trade counts and P&L grouped by strategy and symbol."""
     init_db()
-    where_clause = "WHERE strategy = ?" if strategy else ""
-    params = (strategy,) if strategy else ()
+    where_parts = []
+    params = []
+    if strategy:
+        where_parts.append("strategy = ?")
+        params.append(strategy)
+    if user_id is not None:
+        where_parts.append("user_id = ?")
+        params.append(user_id)
+    where_clause = f"WHERE {' AND '.join(where_parts)}" if where_parts else ""
 
-    with _connect() as conn:
+    with _DB_LOCK, _connect() as conn:
         rows = conn.execute(
             f"""
             SELECT
@@ -319,7 +681,7 @@ def get_symbol_summary(strategy=None):
             GROUP BY strategy, symbol
             ORDER BY strategy ASC, total_pnl DESC, symbol ASC
             """,
-            params,
+            tuple(params),
         ).fetchall()
 
     return [
@@ -362,8 +724,8 @@ def _trade_label(trade):
     return f"{_coin_label(trade['symbol'])} {side} ({trade['strategy']})"
 
 
-def format_daily_report(report_date=None, strategy=None, open_prices=None):
-    """Format a day-wise P&L report with monthly totals, strategy/coin breakdown, and open trades."""
+def format_daily_report(report_date=None, strategy=None, open_prices=None, user_id=None):
+    """Format a day-wise P&L report with monthly/all-time totals, counts, and open trades."""
     if report_date is None:
         target_date = datetime.now().astimezone().date()
     elif isinstance(report_date, str):
@@ -372,7 +734,7 @@ def format_daily_report(report_date=None, strategy=None, open_prices=None):
         target_date = report_date
 
     target_month = (target_date.year, target_date.month)
-    closed_trades = get_closed_trades(strategy=strategy)
+    closed_trades = get_closed_trades(strategy=strategy, user_id=user_id)
 
     day_trades = []
     month_trades = []
@@ -389,7 +751,7 @@ def format_daily_report(report_date=None, strategy=None, open_prices=None):
         if trade_date == target_date:
             day_trades.append(trade)
 
-    opened_today = count_opened_on(target_date, strategy=strategy)
+    opened_today = count_opened_on(target_date, strategy=strategy, user_id=user_id)
 
     date_label = target_date.strftime("%-d %b")
     lines = [f"📊 Your {config.REPORT_NAME} P&L · {date_label}", ""]
@@ -446,7 +808,7 @@ def format_daily_report(report_date=None, strategy=None, open_prices=None):
     lines.append(f"This month: {format_usd_inr(month_pnl)} over {len(month_trades)} trades")
     lines.append(f"All time: {format_usd_inr(all_pnl)} over {len(all_trades)} trades")
 
-    open_trades = get_open_trades()
+    open_trades = get_open_trades(user_id=user_id)
     if strategy:
         open_trades = [t for t in open_trades if t["strategy"] == strategy]
 
@@ -475,9 +837,9 @@ def format_daily_report(report_date=None, strategy=None, open_prices=None):
     return "\n".join(lines)
 
 
-def format_report(strategy=None, title="STRATEGY P&L REPORT"):
+def format_report(strategy=None, title="STRATEGY P&L REPORT", user_id=None):
     """Format an all-time summary report of trade counts and P&L per strategy and symbol."""
-    summaries = get_strategy_summary(strategy)
+    summaries = get_strategy_summary(strategy=strategy, user_id=user_id)
     if not summaries:
         return f"{title}\nNo trades recorded yet."
 
@@ -499,7 +861,7 @@ def format_report(strategy=None, title="STRATEGY P&L REPORT"):
             f"PnL={format_usd_inr(item['total_pnl'])}"
         )
 
-    sym_rows = get_symbol_summary(strategy)
+    sym_rows = get_symbol_summary(strategy=strategy, user_id=user_id)
     if sym_rows:
         lines.append("")
         lines.append("By Symbol:")
