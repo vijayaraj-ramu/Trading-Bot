@@ -62,6 +62,18 @@ def verify_credentials(api_key, api_secret):
     return api("GET", "/v2/wallet/balances", auth=True, creds=(api_key, api_secret))
 
 
+def get_order_leverage(product_id, creds):
+    """Fetch user's configured leverage for a product on Delta Exchange, or None."""
+    if not creds:
+        return None
+    try:
+        res = api("GET", f"/v2/products/{product_id}/orders/leverage", auth=True, creds=creds)
+        lev = float(res["result"]["leverage"])
+        return lev if lev > 0 else None
+    except Exception:
+        return None
+
+
 def get_product_info(symbol, fallback_tick=None):
     result = api("GET", f"/v2/products/{symbol}")["result"]
     raw_tick = result.get("tick_size")
@@ -538,6 +550,16 @@ def _get_latest_price(symbol, latest_prices):
     return None
 
 
+def _get_user_leverage(product_id, user_row):
+    if not (user_row and user_row.get("api_key") and user_row.get("api_secret_enc")):
+        return None
+    try:
+        creds = (user_row["api_key"], crypto.decrypt_secret(user_row["api_secret_enc"]))
+        return get_order_leverage(product_id, creds)
+    except Exception:
+        return None
+
+
 def _telegram_poller_loop(latest_prices, wake_event):
     raw_offset = tracker.get_meta("tg_update_offset")
     offset = int(raw_offset) if raw_offset else None
@@ -553,6 +575,7 @@ def _telegram_poller_loop(latest_prices, wake_event):
                     strategies=STRATEGIES,
                     timeframes=TF_SECONDS,
                     price_fn=lambda sym: _get_latest_price(sym, latest_prices),
+                    leverage_fn=_get_user_leverage,
                     open_prices_fn=lambda: dict(latest_prices),
                     on_change_fn=wake_event.set,
                 )

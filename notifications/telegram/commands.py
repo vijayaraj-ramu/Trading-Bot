@@ -79,6 +79,13 @@ def _position_notional(wiz):
     return float(wiz["size"]) * float(wiz["contract_value"]) * float(wiz["price"])
 
 
+def _margin_info(wiz, notional):
+    lev = wiz.get("leverage")
+    if lev and lev > 0:
+        return f"{lev:g}x Margin: {_format_amt(notional / lev)}"
+    return f"~10x Margin: {_format_amt(notional / 10)}"
+
+
 def _sl_summary_line(wiz, notional):
     if wiz.get("trail_sl_pct") is not None:
         pct = wiz["trail_sl_pct"]
@@ -164,9 +171,12 @@ def _prompt_timeframe(chat_id, wiz, timeframes, message_id=None):
 
 def _prompt_size(chat_id, wiz, message_id=None):
     one_lot = float(wiz["contract_value"]) * float(wiz["price"])
+    lev = wiz.get("leverage")
+    lev_val = lev if (lev and lev > 0) else 10.0
+    lev_tag = f"{lev_val:g}x" if (lev and lev > 0) else "~10x"
     preview_lots = [1, 5, 10, 25]
     preview_lines = [
-        f"• {n} lot{'s' if n > 1 else ''}: Value {_format_amt(n * one_lot)} | ~10x Margin {_format_amt((n * one_lot) / 10)}"
+        f"• {n} lot{'s' if n > 1 else ''}: Value {_format_amt(n * one_lot)} | {lev_tag} Margin {_format_amt((n * one_lot) / lev_val)}"
         for n in preview_lots
     ]
     text = "\n".join([
@@ -196,7 +206,7 @@ def _prompt_sl(chat_id, wiz, message_id=None):
     notional = _position_notional(wiz)
     text = "\n".join([
         f"⚙️ Setup {wiz['symbol']} | {wiz['strategy']} ({wiz['timeframe']})",
-        f"Lot Size: {wiz['size']} · Value: {_format_amt(notional)} · ~10x Margin: {_format_amt(notional / 10)}",
+        f"Lot Size: {wiz['size']} · Value: {_format_amt(notional)} · {_margin_info(wiz, notional)}",
         "",
         "Step 5/6: Choose Stop Loss (Fixed, Trailing, or Skip):",
         f"• 1% Risk = ~{_format_amt(notional * 0.01)} | 2% Risk = ~{_format_amt(notional * 0.02)}",
@@ -268,7 +278,7 @@ def _finish_wizard(chat_id, user_id, wiz, on_change_fn=None, message_id=None):
         f"✅ Saved {wiz['symbol']}!",
         f"Direction: {DIRECTION_LABELS[wiz.get('side_mode', 'both')]}",
         f"Strategy: {wiz['strategy']} ({wiz['timeframe']})",
-        f"Lot Size: {wiz['size']} · Value: {_format_amt(notional)} · ~10x Margin: {_format_amt(notional / 10)}",
+        f"Lot Size: {wiz['size']} · Value: {_format_amt(notional)} · {_margin_info(wiz, notional)}",
         _sl_summary_line(wiz, notional),
         _tp_summary_line(wiz, notional),
     ])
@@ -492,6 +502,7 @@ def handle_update(
     strategies,
     timeframes,
     price_fn=None,
+    leverage_fn=None,
     open_prices_fn=None,
     on_change_fn=None,
 ):
@@ -595,11 +606,13 @@ def handle_update(
 
         symbol = args[0].upper()
         try:
-            _, tick, contract_value = product_fn(symbol)
+            pid, tick, contract_value = product_fn(symbol)
             live_price = float(price_fn(symbol)) if price_fn else None
         except Exception as exc:
             send_message(f"Could not load {symbol} from Delta Exchange: {exc}", chat_id=chat_id)
             return
+
+        user_leverage = leverage_fn(pid, user) if leverage_fn else None
 
         if len(args) == 1:
             if live_price is None:
@@ -611,6 +624,7 @@ def handle_update(
                 "price": live_price,
                 "tick": tick,
                 "contract_value": contract_value,
+                "leverage": user_leverage,
                 "side_mode": "both",
                 "strategy": None,
                 "timeframe": None,
@@ -674,6 +688,7 @@ def handle_update(
                 "size": size,
                 "price": live_price,
                 "contract_value": contract_value,
+                "leverage": user_leverage,
                 "side_mode": "both",
                 "sl_pct": sl_pct,
                 "trail_sl_pct": None,
@@ -685,7 +700,7 @@ def handle_update(
                     f"✅ Saved {symbol}!",
                     f"Direction: {DIRECTION_LABELS['both']}",
                     f"Strategy: {strategy} ({timeframe})",
-                    f"Lot Size: {size} · Value: {_format_amt(notional)} · ~10x Margin: {_format_amt(notional / 10)}",
+                    f"Lot Size: {size} · Value: {_format_amt(notional)} · {_margin_info(wiz_preview, notional)}",
                     _sl_summary_line(wiz_preview, notional),
                     _tp_summary_line(wiz_preview, notional),
                 ]),
