@@ -31,6 +31,8 @@ CREATE TABLE IF NOT EXISTS subscriptions (
     size INTEGER NOT NULL,
     sl_pct REAL,
     tp_pct REAL,
+    trail_sl_pct REAL,
+    side_mode TEXT NOT NULL DEFAULT 'both',
     tick REAL,
     is_active INTEGER NOT NULL DEFAULT 1,
     last_position_size INTEGER,
@@ -123,6 +125,14 @@ def init_db():
         if "user_id" not in cols:
             conn.execute("ALTER TABLE trades ADD COLUMN user_id INTEGER NOT NULL DEFAULT 0")
         conn.execute("CREATE INDEX IF NOT EXISTS idx_trades_user ON trades (user_id, status)")
+        sub_cols = {
+            row["name"]
+            for row in conn.execute("PRAGMA table_info(subscriptions)").fetchall()
+        }
+        if "trail_sl_pct" not in sub_cols:
+            conn.execute("ALTER TABLE subscriptions ADD COLUMN trail_sl_pct REAL")
+        if "side_mode" not in sub_cols:
+            conn.execute("ALTER TABLE subscriptions ADD COLUMN side_mode TEXT NOT NULL DEFAULT 'both'")
 
 
 def get_meta(key):
@@ -254,6 +264,8 @@ def upsert_subscription(
     sl_pct=None,
     tp_pct=None,
     tick=None,
+    side_mode="both",
+    trail_sl_pct=None,
 ):
     """Create or update a user's strategy configuration for a symbol."""
     init_db()
@@ -262,21 +274,36 @@ def upsert_subscription(
         conn.execute(
             """
             INSERT INTO subscriptions (
-                user_id, symbol, strategy, timeframe, size, sl_pct, tp_pct, tick,
-                is_active, created_at, updated_at
+                user_id, symbol, strategy, timeframe, size, sl_pct, tp_pct,
+                trail_sl_pct, side_mode, tick, is_active, created_at, updated_at
             )
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)
             ON CONFLICT(user_id, symbol) DO UPDATE SET
                 strategy = excluded.strategy,
                 timeframe = excluded.timeframe,
                 size = excluded.size,
                 sl_pct = excluded.sl_pct,
                 tp_pct = excluded.tp_pct,
+                trail_sl_pct = excluded.trail_sl_pct,
+                side_mode = excluded.side_mode,
                 tick = COALESCE(excluded.tick, subscriptions.tick),
                 is_active = 1,
                 updated_at = excluded.updated_at
             """,
-            (user_id, symbol, strategy, timeframe, int(size), sl_pct, tp_pct, tick, now, now),
+            (
+                user_id,
+                symbol,
+                strategy,
+                timeframe,
+                int(size),
+                sl_pct,
+                tp_pct,
+                trail_sl_pct,
+                side_mode,
+                tick,
+                now,
+                now,
+            ),
         )
         row = conn.execute(
             "SELECT * FROM subscriptions WHERE user_id = ? AND symbol = ?",
@@ -385,6 +412,8 @@ def seed_default_user_from_env():
             sl_pct=sym_cfg.sl_pct,
             tp_pct=sym_cfg.tp_pct,
             tick=sym_cfg.tick,
+            side_mode=sym_cfg.side_mode,
+            trail_sl_pct=sym_cfg.trail_sl_pct,
         )
     # Assign any legacy user_id=0 trades created before multi-user migration to this owner.
     with _DB_LOCK, _connect() as conn:

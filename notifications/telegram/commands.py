@@ -1,22 +1,278 @@
-"""Telegram bot command router for multi-user onboarding and controls."""
+"""Telegram bot command router and interactive /set setup wizard."""
 
+import json
 import os
 from datetime import date
 
 import config as app_config
 import tracker
 from tracker import crypto
-from .notifier import delete_message, send_message
+from .notifier import answer_callback_query, delete_message, edit_message_text, send_message
+
+DIRECTION_LABELS = {
+    "long": "Long Only",
+    "short": "Short Only",
+    "both": "Both (Long & Short)",
+}
+
+
+def _wizard_key(chat_id):
+    return f"wizard:{chat_id}"
+
+
+def _get_wizard(chat_id):
+    raw = tracker.get_meta(_wizard_key(chat_id))
+    return json.loads(raw) if raw else None
+
+
+def _save_wizard(chat_id, state):
+    tracker.set_meta(_wizard_key(chat_id), json.dumps(state))
+
+
+def _clear_wizard(chat_id):
+    tracker.set_meta(_wizard_key(chat_id), "")
 
 
 def _parse_optional_pct(raw):
     text = raw.strip().lower()
     if text in {"", "0", "0.0", "none", "null", "-"}:
         return None
-    val = float(text)
+    if text.endswith("%"):
+        val = float(text[:-1].strip()) / 100.0
+    else:
+        val = float(text)
     if val < 0:
-        raise ValueError("SL/TP percentage must be >= 0.")
+        raise ValueError("Percentage must be >= 0.")
     return val if val > 0 else None
+
+
+def _parse_wizard_pct(raw):
+    """Parse user-entered SL/TP percentage: supports '1.5%', '1.5' (>=0.2 -> %), or '0.015' (<0.2 -> ratio)."""
+    text = raw.strip().lower()
+    if text in {"", "0", "0.0", "none", "null", "skip", "-"}:
+        return None
+    if text.endswith("%"):
+        val = float(text[:-1].strip()) / 100.0
+    else:
+        num = float(text)
+        if num < 0:
+            raise ValueError("Percentage must be >= 0.")
+        val = num / 100.0 if num >= 0.2 else num
+    if val > 1.0:
+        raise ValueError("Percentage cannot exceed 100%.")
+    return val if val > 0 else None
+
+
+def _format_amt(usd_amount):
+    sign = "" if usd_amount >= 0 else "-"
+    abs_usd = abs(usd_amount)
+    usd_str = f"{sign}${abs_usd:,.4f}" if 0 < abs_usd < 0.01 else f"{sign}${abs_usd:,.2f}"
+    inr_val = round(abs_usd * tracker.config.USD_INR_RATE)
+    return f"{usd_str} ({sign}₹{inr_val:,})"
+
+
+def _pct_label(pct):
+    return f"{pct * 100:.2f}".rstrip("0").rstrip(".") + "%"
+
+
+def _position_notional(wiz):
+    return float(wiz["size"]) * float(wiz["contract_value"]) * float(wiz["price"])
+
+
+def _sl_summary_line(wiz, notional):
+    if wiz.get("trail_sl_pct") is not None:
+        pct = wiz["trail_sl_pct"]
+        risk = notional * pct
+        return f"Stop Loss: Trailing {_pct_label(pct)} · Risk ~{_format_amt(risk)}"
+    if wiz.get("sl_pct") is not None:
+        pct = wiz["sl_pct"]
+        risk = notional * pct
+        return f"Stop Loss: Fixed {_pct_label(pct)} · Risk ~{_format_amt(risk)}"
+    return "Stop Loss: None"
+
+
+def _tp_summary_line(wiz, notional):
+    if wiz.get("tp_pct") is not None:
+        pct = wiz["tp_pct"]
+        target = notional * pct
+        return f"Take Profit: {_pct_label(pct)} · Target ~{_format_amt(target)}"
+    return "Take Profit: None"
+
+
+def _kb(rows):
+    return {"inline_keyboard": rows}
+
+
+def _send_or_edit(chat_id, message_id, text, reply_markup=None):
+    if message_id:
+        try:
+            edit_message_text(chat_id, message_id, text, reply_markup=reply_markup)
+            return
+        except Exception:
+            pass
+    send_message(text, chat_id=chat_id, reply_markup=reply_markup)
+
+
+def _prompt_direction(chat_id, wiz, message_id=None):
+    one_lot = float(wiz["contract_value"]) * float(wiz["price"])
+    text = "\n".join([
+        f"⚙️ Setup {wiz['symbol']}",
+        f"Price: ${wiz['price']:,.4f} | 1 Lot = {_format_amt(one_lot)}",
+        "",
+        "Step 1/6: Choose trade direction:",
+    ])
+    markup = _kb([
+        [
+            {"text": "📈 Long Only", "callback_data": "wiz:dir:long"},
+            {"text": "📉 Short Only", "callback_data": "wiz:dir:short"},
+        ],
+        [{"text": "🔄 Both (Long & Short)", "callback_data": "wiz:dir:both"}],
+        [{"text": "❌ Cancel", "callback_data": "wiz:cancel"}],
+    ])
+    _send_or_edit(chat_id, message_id, text, markup)
+
+
+def _prompt_strategy(chat_id, wiz, strategies, message_id=None):
+    text = "\n".join([
+        f"⚙️ Setup {wiz['symbol']}",
+        f"Direction: {DIRECTION_LABELS[wiz['side_mode']]}",
+        "",
+        "Step 2/6: Choose strategy:",
+    ])
+    rows = [
+        [{"text": name, "callback_data": f"wiz:strat:{name}"}]
+        for name in sorted(strategies)
+    ]
+    rows.append([{"text": "❌ Cancel", "callback_data": "wiz:cancel"}])
+    _send_or_edit(chat_id, message_id, text, _kb(rows))
+
+
+def _prompt_timeframe(chat_id, wiz, timeframes, message_id=None):
+    text = "\n".join([
+        f"⚙️ Setup {wiz['symbol']}",
+        f"Direction: {DIRECTION_LABELS[wiz['side_mode']]} | Strategy: {wiz['strategy']}",
+        "",
+        "Step 3/6: Choose timeframe:",
+    ])
+    tfs = [tf for tf in timeframes if tf != "5s"]
+    rows = []
+    for i in range(0, len(tfs), 4):
+        rows.append([{"text": tf, "callback_data": f"wiz:tf:{tf}"} for tf in tfs[i : i + 4]])
+    rows.append([{"text": "❌ Cancel", "callback_data": "wiz:cancel"}])
+    _send_or_edit(chat_id, message_id, text, _kb(rows))
+
+
+def _prompt_size(chat_id, wiz, message_id=None):
+    one_lot = float(wiz["contract_value"]) * float(wiz["price"])
+    preview_lots = [1, 5, 10, 25]
+    preview_lines = [
+        f"• {n} lot{'s' if n > 1 else ''}: Value {_format_amt(n * one_lot)} | ~10x Margin {_format_amt((n * one_lot) / 10)}"
+        for n in preview_lots
+    ]
+    text = "\n".join([
+        f"⚙️ Setup {wiz['symbol']} | {wiz['strategy']} ({wiz['timeframe']})",
+        f"Price: ${wiz['price']:,.4f} | 1 Lot = {_format_amt(one_lot)}",
+        "",
+        "Step 4/6: Choose or type Lot Size:",
+        *preview_lines,
+        "",
+        "Tap a button or reply with any number (e.g. 15):",
+    ])
+    markup = _kb([
+        [
+            {"text": "1", "callback_data": "wiz:size:1"},
+            {"text": "5", "callback_data": "wiz:size:5"},
+            {"text": "10", "callback_data": "wiz:size:10"},
+            {"text": "25", "callback_data": "wiz:size:25"},
+            {"text": "50", "callback_data": "wiz:size:50"},
+            {"text": "100", "callback_data": "wiz:size:100"},
+        ],
+        [{"text": "❌ Cancel", "callback_data": "wiz:cancel"}],
+    ])
+    _send_or_edit(chat_id, message_id, text, markup)
+
+
+def _prompt_sl(chat_id, wiz, message_id=None):
+    notional = _position_notional(wiz)
+    text = "\n".join([
+        f"⚙️ Setup {wiz['symbol']} | {wiz['strategy']} ({wiz['timeframe']})",
+        f"Lot Size: {wiz['size']} · Value: {_format_amt(notional)} · ~10x Margin: {_format_amt(notional / 10)}",
+        "",
+        "Step 5/6: Choose Stop Loss (Fixed, Trailing, or Skip):",
+        f"• 1% Risk = ~{_format_amt(notional * 0.01)} | 2% Risk = ~{_format_amt(notional * 0.02)}",
+    ])
+    markup = _kb([
+        [{"text": "🚫 No Stop Loss", "callback_data": "wiz:sl:none:0"}],
+        [
+            {"text": "🛑 Fixed 0.5%", "callback_data": "wiz:sl:fixed:0.005"},
+            {"text": "🛑 Fixed 1%", "callback_data": "wiz:sl:fixed:0.01"},
+            {"text": "🛑 Fixed 2%", "callback_data": "wiz:sl:fixed:0.02"},
+        ],
+        [
+            {"text": "📐 Trail 0.5%", "callback_data": "wiz:sl:trail:0.005"},
+            {"text": "📐 Trail 1%", "callback_data": "wiz:sl:trail:0.01"},
+            {"text": "📐 Trail 2%", "callback_data": "wiz:sl:trail:0.02"},
+        ],
+        [
+            {"text": "✏️ Custom Fixed %", "callback_data": "wiz:sl:custom_fixed:0"},
+            {"text": "✏️ Custom Trail %", "callback_data": "wiz:sl:custom_trail:0"},
+        ],
+        [{"text": "❌ Cancel", "callback_data": "wiz:cancel"}],
+    ])
+    _send_or_edit(chat_id, message_id, text, markup)
+
+
+def _prompt_tp(chat_id, wiz, message_id=None):
+    notional = _position_notional(wiz)
+    text = "\n".join([
+        f"⚙️ Setup {wiz['symbol']} | {wiz['strategy']} ({wiz['timeframe']})",
+        f"Lot Size: {wiz['size']} · Value: {_format_amt(notional)}",
+        _sl_summary_line(wiz, notional),
+        "",
+        "Step 6/6: Choose Take Profit (Optional):",
+        f"• 1% Target = ~{_format_amt(notional * 0.01)} | 2% Target = ~{_format_amt(notional * 0.02)}",
+    ])
+    markup = _kb([
+        [{"text": "🚫 No Take Profit", "callback_data": "wiz:tp:none"}],
+        [
+            {"text": "🎯 TP 1%", "callback_data": "wiz:tp:0.01"},
+            {"text": "🎯 TP 2%", "callback_data": "wiz:tp:0.02"},
+            {"text": "🎯 TP 3%", "callback_data": "wiz:tp:0.03"},
+            {"text": "🎯 TP 5%", "callback_data": "wiz:tp:0.05"},
+        ],
+        [{"text": "✏️ Custom TP %", "callback_data": "wiz:tp:custom"}],
+        [{"text": "❌ Cancel", "callback_data": "wiz:cancel"}],
+    ])
+    _send_or_edit(chat_id, message_id, text, markup)
+
+
+def _finish_wizard(chat_id, user_id, wiz, on_change_fn=None, message_id=None):
+    tracker.upsert_subscription(
+        user_id,
+        wiz["symbol"],
+        wiz["strategy"],
+        wiz["timeframe"],
+        wiz["size"],
+        sl_pct=wiz.get("sl_pct"),
+        tp_pct=wiz.get("tp_pct"),
+        tick=wiz.get("tick"),
+        side_mode=wiz.get("side_mode", "both"),
+        trail_sl_pct=wiz.get("trail_sl_pct"),
+    )
+    _clear_wizard(chat_id)
+    if on_change_fn:
+        on_change_fn()
+
+    notional = _position_notional(wiz)
+    summary = "\n".join([
+        f"✅ Saved {wiz['symbol']}!",
+        f"Direction: {DIRECTION_LABELS[wiz.get('side_mode', 'both')]}",
+        f"Strategy: {wiz['strategy']} ({wiz['timeframe']})",
+        f"Lot Size: {wiz['size']} · Value: {_format_amt(notional)} · ~10x Margin: {_format_amt(notional / 10)}",
+        _sl_summary_line(wiz, notional),
+        _tp_summary_line(wiz, notional),
+    ])
+    _send_or_edit(chat_id, message_id, summary)
 
 
 def _help_text(strategies, timeframes):
@@ -33,9 +289,9 @@ def _help_text(strategies, timeframes):
     lines.extend([
         "3. Connect your API key:",
         "   /connect <API_KEY> <API_SECRET>",
-        "4. Add a strategy:",
-        "   /set BTCUSD supertrend_recovery 15m 10",
-        "   Optional SL/TP: /set BTCUSD supertrend_recovery 15m 10 0.01 0.02",
+        "4. Configure a coin interactively (step-by-step):",
+        "   /set BTCUSD",
+        "   (Or quick 1-line: /set BTCUSD supertrend_recovery 15m 10 [SL] [TP])",
         "",
         f"Strategies: {', '.join(sorted(strategies))}",
         f"Timeframes: {', '.join(timeframes)}",
@@ -47,9 +303,186 @@ def _help_text(strategies, timeframes):
         "/remove <SYMBOL> - Remove a symbol",
         "/pause - Pause your trading",
         "/resume - Resume your trading",
+        "/cancel - Cancel current setup",
         "/disconnect - Remove your stored API key",
     ])
     return "\n".join(lines)
+
+
+def _handle_callback(
+    cb,
+    verify_creds_fn,
+    product_fn,
+    strategies,
+    timeframes,
+    on_change_fn=None,
+):
+    cb_id = cb.get("id")
+    data = cb.get("data") or ""
+    msg = cb.get("message") or {}
+    chat_id = (msg.get("chat") or {}).get("id")
+    message_id = msg.get("message_id")
+    from_user = cb.get("from") or {}
+
+    answer_callback_query(cb_id)
+    if not chat_id or not data.startswith("wiz:"):
+        return
+
+    user = tracker.ensure_user(
+        chat_id,
+        username=from_user.get("username"),
+        first_name=from_user.get("first_name"),
+    )
+
+    if data == "wiz:cancel":
+        _clear_wizard(chat_id)
+        _send_or_edit(chat_id, message_id, "Setup cancelled.")
+        return
+
+    wiz = _get_wizard(chat_id)
+    if not wiz:
+        send_message("Setup session expired. Send /set <SYMBOL> to start again.", chat_id=chat_id)
+        return
+
+    parts = data.split(":")
+    action = parts[1]
+
+    if action == "dir" and len(parts) == 3:
+        side_mode = parts[2]
+        if side_mode not in DIRECTION_LABELS:
+            return
+        wiz["side_mode"] = side_mode
+        wiz["step"] = "strategy"
+        _save_wizard(chat_id, wiz)
+        _prompt_strategy(chat_id, wiz, strategies, message_id=message_id)
+        return
+
+    if action == "strat" and len(parts) == 3:
+        strat = parts[2]
+        if strat not in strategies:
+            return
+        wiz["strategy"] = strat
+        wiz["step"] = "timeframe"
+        _save_wizard(chat_id, wiz)
+        _prompt_timeframe(chat_id, wiz, timeframes, message_id=message_id)
+        return
+
+    if action == "tf" and len(parts) == 3:
+        tf = parts[2]
+        if tf not in timeframes:
+            return
+        wiz["timeframe"] = tf
+        wiz["step"] = "size"
+        _save_wizard(chat_id, wiz)
+        _prompt_size(chat_id, wiz, message_id=message_id)
+        return
+
+    if action == "size" and len(parts) == 3:
+        size = int(parts[2])
+        wiz["size"] = size
+        wiz["step"] = "sl"
+        _save_wizard(chat_id, wiz)
+        _prompt_sl(chat_id, wiz, message_id=message_id)
+        return
+
+    if action == "sl" and len(parts) == 4:
+        sl_kind, val_str = parts[2], parts[3]
+        if sl_kind == "none":
+            wiz["sl_pct"] = None
+            wiz["trail_sl_pct"] = None
+            wiz["step"] = "tp"
+            _save_wizard(chat_id, wiz)
+            _prompt_tp(chat_id, wiz, message_id=message_id)
+        elif sl_kind == "fixed":
+            wiz["sl_pct"] = float(val_str)
+            wiz["trail_sl_pct"] = None
+            wiz["step"] = "tp"
+            _save_wizard(chat_id, wiz)
+            _prompt_tp(chat_id, wiz, message_id=message_id)
+        elif sl_kind == "trail":
+            wiz["sl_pct"] = None
+            wiz["trail_sl_pct"] = float(val_str)
+            wiz["step"] = "tp"
+            _save_wizard(chat_id, wiz)
+            _prompt_tp(chat_id, wiz, message_id=message_id)
+        elif sl_kind in {"custom_fixed", "custom_trail"}:
+            wiz["custom_sl_kind"] = "fixed" if sl_kind == "custom_fixed" else "trail"
+            wiz["step"] = "sl_custom"
+            _save_wizard(chat_id, wiz)
+            label = "Fixed SL" if wiz["custom_sl_kind"] == "fixed" else "Trailing SL"
+            _send_or_edit(
+                chat_id,
+                message_id,
+                f"Enter {label} % for {wiz['symbol']} (e.g. 1.5 or 1.5% for 1.5%, or 0 to skip):",
+            )
+        return
+
+    if action == "tp" and len(parts) == 3:
+        val_str = parts[2]
+        if val_str == "none":
+            wiz["tp_pct"] = None
+            _finish_wizard(chat_id, user["id"], wiz, on_change_fn=on_change_fn, message_id=message_id)
+        elif val_str == "custom":
+            wiz["step"] = "tp_custom"
+            _save_wizard(chat_id, wiz)
+            _send_or_edit(
+                chat_id,
+                message_id,
+                f"Enter Take Profit % for {wiz['symbol']} (e.g. 2.5 or 2.5%, or 0 to skip):",
+            )
+        else:
+            wiz["tp_pct"] = float(val_str)
+            _finish_wizard(chat_id, user["id"], wiz, on_change_fn=on_change_fn, message_id=message_id)
+
+
+def _handle_wizard_text(chat_id, user_id, text, on_change_fn=None):
+    wiz = _get_wizard(chat_id)
+    if not wiz:
+        return False
+
+    step = wiz.get("step")
+    if step == "size":
+        try:
+            size = int(text.strip())
+            if size <= 0:
+                raise ValueError
+        except ValueError:
+            send_message("Please enter a positive whole number for Lot Size (e.g. 10), or /cancel.", chat_id=chat_id)
+            return True
+        wiz["size"] = size
+        wiz["step"] = "sl"
+        _save_wizard(chat_id, wiz)
+        _prompt_sl(chat_id, wiz)
+        return True
+
+    if step == "sl_custom":
+        try:
+            pct = _parse_wizard_pct(text)
+        except ValueError as exc:
+            send_message(f"{exc} Try e.g. 1.5 or 1.5%, or 0 to skip.", chat_id=chat_id)
+            return True
+        if wiz.get("custom_sl_kind") == "trail":
+            wiz["trail_sl_pct"] = pct
+            wiz["sl_pct"] = None
+        else:
+            wiz["sl_pct"] = pct
+            wiz["trail_sl_pct"] = None
+        wiz["step"] = "tp"
+        _save_wizard(chat_id, wiz)
+        _prompt_tp(chat_id, wiz)
+        return True
+
+    if step == "tp_custom":
+        try:
+            pct = _parse_wizard_pct(text)
+        except ValueError as exc:
+            send_message(f"{exc} Try e.g. 2.5 or 2.5%, or 0 to skip.", chat_id=chat_id)
+            return True
+        wiz["tp_pct"] = pct
+        _finish_wizard(chat_id, user_id, wiz, on_change_fn=on_change_fn)
+        return True
+
+    return False
 
 
 def handle_update(
@@ -58,15 +491,27 @@ def handle_update(
     product_fn,
     strategies,
     timeframes,
+    price_fn=None,
     open_prices_fn=None,
     on_change_fn=None,
 ):
-    """Process one Telegram update message and reply to the sender."""
+    """Process one Telegram update (message or callback_query)."""
+    if "callback_query" in update:
+        _handle_callback(
+            update["callback_query"],
+            verify_creds_fn=verify_creds_fn,
+            product_fn=product_fn,
+            strategies=strategies,
+            timeframes=timeframes,
+            on_change_fn=on_change_fn,
+        )
+        return
+
     msg = update.get("message") or {}
     text = (msg.get("text") or "").strip()
     chat = msg.get("chat") or {}
     chat_id = chat.get("id")
-    if not chat_id or not text.startswith("/"):
+    if not chat_id or not text:
         return
 
     from_user = msg.get("from") or {}
@@ -76,9 +521,21 @@ def handle_update(
         first_name=from_user.get("first_name"),
     )
 
+    if not text.startswith("/"):
+        _handle_wizard_text(chat_id, user["id"], text, on_change_fn=on_change_fn)
+        return
+
+    # Any slash command clears an in-progress wizard cleanly.
     parts = text.split()
     cmd = parts[0].split("@")[0].lower()
     args = parts[1:]
+
+    if cmd == "/cancel":
+        _clear_wizard(chat_id)
+        send_message("Setup cancelled.", chat_id=chat_id)
+        return
+
+    _clear_wizard(chat_id)
 
     if cmd in {"/start", "/help"}:
         send_message(_help_text(strategies, timeframes), chat_id=chat_id)
@@ -104,7 +561,7 @@ def handle_update(
             on_change_fn()
         send_message(
             f"Connected! Key {crypto.mask_key(api_key)} verified and encrypted.\n"
-            "Next: set a strategy with /set BTCUSD supertrend_recovery 15m 10",
+            "Next: run /set BTCUSD to configure your strategy.",
             chat_id=chat_id,
         )
         return
@@ -132,15 +589,48 @@ def handle_update(
         return
 
     if cmd == "/set":
+        if not args:
+            send_message("Send /set <SYMBOL>, for example: /set BTCUSD", chat_id=chat_id)
+            return
+
+        symbol = args[0].upper()
+        try:
+            _, tick, contract_value = product_fn(symbol)
+            live_price = float(price_fn(symbol)) if price_fn else None
+        except Exception as exc:
+            send_message(f"Could not load {symbol} from Delta Exchange: {exc}", chat_id=chat_id)
+            return
+
+        if len(args) == 1:
+            if live_price is None:
+                send_message(f"Could not fetch latest price for {symbol}. Try again shortly.", chat_id=chat_id)
+                return
+            wiz = {
+                "step": "direction",
+                "symbol": symbol,
+                "price": live_price,
+                "tick": tick,
+                "contract_value": contract_value,
+                "side_mode": "both",
+                "strategy": None,
+                "timeframe": None,
+                "size": None,
+                "sl_pct": None,
+                "trail_sl_pct": None,
+                "tp_pct": None,
+            }
+            _save_wizard(chat_id, wiz)
+            _prompt_direction(chat_id, wiz)
+            return
+
+        # Quick 1-line mode: /set <SYMBOL> <STRATEGY> <TIMEFRAME> <SIZE> [SL_PCT] [TP_PCT]
         if len(args) not in {4, 5, 6}:
             send_message(
-                "Usage: /set <SYMBOL> <STRATEGY> <TIMEFRAME> <SIZE> [SL_PCT] [TP_PCT]\n"
-                "Example: /set BTCUSD supertrend_recovery 15m 10\n"
-                "With SL/TP: /set BTCUSD supertrend_recovery 15m 10 0.01 0.02",
+                "Use interactive setup: /set BTCUSD\n"
+                "Or 1-line: /set <SYMBOL> <STRATEGY> <TIMEFRAME> <SIZE> [SL_PCT] [TP_PCT]",
                 chat_id=chat_id,
             )
             return
-        symbol = args[0].upper()
         strategy = args[1]
         timeframe = args[2]
         if strategy not in strategies:
@@ -162,11 +652,6 @@ def handle_update(
         except ValueError as exc:
             send_message(str(exc), chat_id=chat_id)
             return
-        try:
-            _, tick, _ = product_fn(symbol)
-        except Exception as exc:
-            send_message(f"Could not find symbol {symbol} on Delta Exchange: {exc}", chat_id=chat_id)
-            return
 
         tracker.upsert_subscription(
             user["id"],
@@ -180,11 +665,38 @@ def handle_update(
         )
         if on_change_fn:
             on_change_fn()
-        send_message(
-            f"Saved: {symbol} | {strategy} ({timeframe}) | size={size} | "
-            f"SL={sl_pct} | TP={tp_pct} | tick={tick}",
-            chat_id=chat_id,
-        )
+
+        if live_price:
+            wiz_preview = {
+                "symbol": symbol,
+                "strategy": strategy,
+                "timeframe": timeframe,
+                "size": size,
+                "price": live_price,
+                "contract_value": contract_value,
+                "side_mode": "both",
+                "sl_pct": sl_pct,
+                "trail_sl_pct": None,
+                "tp_pct": tp_pct,
+            }
+            notional = _position_notional(wiz_preview)
+            send_message(
+                "\n".join([
+                    f"✅ Saved {symbol}!",
+                    f"Direction: {DIRECTION_LABELS['both']}",
+                    f"Strategy: {strategy} ({timeframe})",
+                    f"Lot Size: {size} · Value: {_format_amt(notional)} · ~10x Margin: {_format_amt(notional / 10)}",
+                    _sl_summary_line(wiz_preview, notional),
+                    _tp_summary_line(wiz_preview, notional),
+                ]),
+                chat_id=chat_id,
+            )
+        else:
+            send_message(
+                f"Saved: {symbol} | {strategy} ({timeframe}) | size={size} | "
+                f"SL={sl_pct} | TP={tp_pct} | tick={tick}",
+                chat_id=chat_id,
+            )
         return
 
     if cmd == "/remove":
@@ -210,13 +722,20 @@ def handle_update(
             "",
         ]
         if not subs:
-            lines.append("Strategies: None configured (/set BTCUSD supertrend_recovery 15m 10)")
+            lines.append("Strategies: None configured (/set BTCUSD)")
         else:
             lines.append("Strategies:")
             for s in subs:
+                mode = s.get("side_mode") or "both"
+                sl_text = (
+                    f"trail={_pct_label(s['trail_sl_pct'])}"
+                    if s.get("trail_sl_pct") is not None
+                    else (f"sl={_pct_label(s['sl_pct'])}" if s.get("sl_pct") is not None else "sl=None")
+                )
+                tp_text = f"tp={_pct_label(s['tp_pct'])}" if s.get("tp_pct") is not None else "tp=None"
                 lines.append(
-                    f"• {s['symbol']}: {s['strategy']} ({s['timeframe']}) "
-                    f"size={s['size']} sl={s['sl_pct']} tp={s['tp_pct']}"
+                    f"• {s['symbol']}: {s['strategy']} ({s['timeframe']}) | {mode} | "
+                    f"size={s['size']} | {sl_text} | {tp_text}"
                 )
         send_message("\n".join(lines), chat_id=chat_id)
         return

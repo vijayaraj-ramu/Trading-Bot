@@ -188,18 +188,72 @@ def place_order(product_id, side, price, sym_cfg, tick, creds=None):
         "side": side,
         "order_type": "market_order",
     }
-    sl_price = None
+    sl_label = None
     tp_price = None
-    if sym_cfg.sl_pct is not None:
+    if sym_cfg.trail_sl_pct is not None:
+        trail_amt = max(tick, rt(price * sym_cfg.trail_sl_pct, tick))
+        signed_trail = trail_amt if side == "buy" else -trail_amt
+        body["bracket_trail_amount"] = str(signed_trail)
+        sl_label = f"Trail {trail_amt} ({sym_cfg.trail_sl_pct * 100:.2f}%)"
+    elif sym_cfg.sl_pct is not None:
         sl = price * (1 - sym_cfg.sl_pct) if side == "buy" else price * (1 + sym_cfg.sl_pct)
         sl_price = str(rt(sl, tick))
         body["bracket_stop_loss_price"] = sl_price
+        sl_label = sl_price
     if sym_cfg.tp_pct is not None:
         tp = price * (1 + sym_cfg.tp_pct) if side == "buy" else price * (1 - sym_cfg.tp_pct)
         tp_price = str(rt(tp, tick))
         body["bracket_take_profit_price"] = tp_price
     response = api("POST", "/v2/orders", body=body, auth=True, creds=creds)
-    return response, sl_price, tp_price
+    return response, sl_label, tp_price
+
+
+def _close_position(product_id, close_side, open_size, price, sym_cfg, close_reason, header, creds=None, user_id=0, chat_id=None):
+    close_order = api(
+        "POST",
+        "/v2/orders",
+        body={
+            "product_id": product_id,
+            "size": abs(open_size),
+            "side": close_side,
+            "order_type": "market_order",
+            "reduce_only": True,
+        },
+        auth=True,
+        creds=creds,
+    )
+    print(f"[{sym_cfg.symbol}] Close order:", close_order)
+    for _ in range(10):
+        if position_size(product_id, creds=creds) == 0:
+            break
+        time.sleep(1)
+    else:
+        raise RuntimeError(
+            f"[{sym_cfg.symbol}] Position closure could not be confirmed."
+        )
+
+    close_id = _order_id(close_order)
+    exit_price = _fill_price(close_order, price)
+    closed_trade = tracker.record_close(
+        sym_cfg.symbol,
+        exit_price,
+        close_reason=close_reason,
+        order_id=close_id,
+        user_id=user_id,
+    )
+    notify(
+        _build_close_notification(
+            header,
+            sym_cfg,
+            _side_label(open_size),
+            abs(open_size),
+            exit_price,
+            closed_trade,
+            order_id=close_id,
+            user_id=user_id,
+        ),
+        chat_id=chat_id,
+    )
 
 
 def execute_signal(
@@ -215,60 +269,52 @@ def execute_signal(
     user_id=0,
     chat_id=None,
 ):
+    side_mode = getattr(sym_cfg, "side_mode", "both") or "both"
+    allowed_entry = (
+        side_mode == "both"
+        or (side_mode == "long" and side == "buy")
+        or (side_mode == "short" and side == "sell")
+    )
+
     size = position_size(product_id, creds=creds) if known_size is None else known_size
     if size:
         opposite = (size > 0 and side == "sell") or (size < 0 and side == "buy")
-        if not reverse_position or not opposite:
+        if not opposite or (not reverse_position and allowed_entry):
             print(f"[{sym_cfg.symbol}] Position already open, skipping.")
             return size
 
-        close_order = api(
-            "POST",
-            "/v2/orders",
-            body={
-                "product_id": product_id,
-                "size": abs(size),
-                "side": side,
-                "order_type": "market_order",
-                "reduce_only": True,
-            },
-            auth=True,
-            creds=creds,
-        )
-        print(f"[{sym_cfg.symbol}] Close order:", close_order)
-        for _ in range(10):
-            if position_size(product_id, creds=creds) == 0:
-                break
-            time.sleep(1)
-        else:
-            raise RuntimeError(
-                f"[{sym_cfg.symbol}] Position closure could not be confirmed. Reversal entry skipped."
-            )
-
-        close_id = _order_id(close_order)
-        exit_price = _fill_price(close_order, price)
-        closed_trade = tracker.record_close(
-            sym_cfg.symbol,
-            exit_price,
-            close_reason="reversal",
-            order_id=close_id,
-            user_id=user_id,
-        )
-        notify(
-            _build_close_notification(
-                "POSITION CLOSED (REVERSAL)",
+        if not allowed_entry:
+            _close_position(
+                product_id,
+                side,
+                size,
+                price,
                 sym_cfg,
-                _side_label(size),
-                abs(size),
-                exit_price,
-                closed_trade,
-                order_id=close_id,
+                close_reason="signal_exit",
+                header="POSITION CLOSED (SIGNAL EXIT)",
+                creds=creds,
                 user_id=user_id,
-            ),
+                chat_id=chat_id,
+            )
+            return 0
+
+        _close_position(
+            product_id,
+            side,
+            size,
+            price,
+            sym_cfg,
+            close_reason="reversal",
+            header="POSITION CLOSED (REVERSAL)",
+            creds=creds,
+            user_id=user_id,
             chat_id=chat_id,
         )
 
-    order_res, sl_price, tp_price = place_order(product_id, side, price, sym_cfg, tick, creds=creds)
+    if not allowed_entry:
+        return 0
+
+    order_res, sl_label, tp_price = place_order(product_id, side, price, sym_cfg, tick, creds=creds)
     print(f"[{sym_cfg.symbol}] Order:", order_res)
     order_id = _order_id(order_res)
     entry_price = _fill_price(order_res, price)
@@ -288,7 +334,7 @@ def execute_signal(
         f"Side: {side.upper()} | Size: {sym_cfg.size}",
         f"Strategy: {sym_cfg.strategy} ({sym_cfg.timeframe})",
         f"Entry Price: {entry_price}",
-        f"SL: {sl_price or 'None'} | TP: {tp_price or 'None'}",
+        f"SL: {sl_label or 'None'} | TP: {tp_price or 'None'}",
     ]
     if order_id is not None:
         order_lines.append(f"Order ID: {order_id}")
@@ -310,6 +356,8 @@ def _sub_to_symbol_config(sub):
         sl_pct=sub["sl_pct"],
         tp_pct=sub["tp_pct"],
         tick=sub["tick"],
+        side_mode=sub.get("side_mode") or "both",
+        trail_sl_pct=sub.get("trail_sl_pct"),
     )
 
 
@@ -478,6 +526,18 @@ def _next_daily_report_ts(hour, minute, now=None):
     return target.timestamp()
 
 
+def _get_latest_price(symbol, latest_prices):
+    if symbol in latest_prices and latest_prices[symbol] is not None:
+        return float(latest_prices[symbol])
+    for tf in ("15m", "5m", "1m"):
+        df = get_candles(symbol, tf, n=5)
+        if not df.empty:
+            price = float(df["close"].iloc[-1])
+            latest_prices[symbol] = price
+            return price
+    return None
+
+
 def _telegram_poller_loop(latest_prices, wake_event):
     raw_offset = tracker.get_meta("tg_update_offset")
     offset = int(raw_offset) if raw_offset else None
@@ -492,6 +552,7 @@ def _telegram_poller_loop(latest_prices, wake_event):
                     product_fn=get_product_info,
                     strategies=STRATEGIES,
                     timeframes=TF_SECONDS,
+                    price_fn=lambda sym: _get_latest_price(sym, latest_prices),
                     open_prices_fn=lambda: dict(latest_prices),
                     on_change_fn=wake_event.set,
                 )

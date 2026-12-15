@@ -30,6 +30,8 @@ class SymbolConfig:
     sl_pct: float | None
     tp_pct: float | None
     tick: float | None
+    side_mode: str = "both"
+    trail_sl_pct: float | None = None
 
 
 def read_bool(name):
@@ -114,6 +116,10 @@ def load_symbols():
         size = read_optional_int(f"{prefix}_SIZE", SIZE)
         sl_pct = read_optional_pct(f"{prefix}_SL_PCT", SL_PCT)
         tp_pct = read_optional_pct(f"{prefix}_TP_PCT", TP_PCT)
+        trail_sl_pct = read_optional_pct(f"{prefix}_TRAIL_SL_PCT", TRAIL_SL_PCT)
+        side_mode = (read_optional_str(f"{prefix}_SIDE", SIDE_MODE) or "both").lower()
+        if side_mode not in {"both", "long", "short"}:
+            raise ValueError(f"{prefix}_SIDE must be both, long, or short in {env_file.name}.")
         tick = read_optional_float(f"{prefix}_TICK", TICK)
 
         if not strategy:
@@ -132,6 +138,8 @@ def load_symbols():
                 sl_pct=sl_pct,
                 tp_pct=tp_pct,
                 tick=tick,
+                side_mode=side_mode,
+                trail_sl_pct=trail_sl_pct,
             )
         )
     return configs
@@ -144,6 +152,8 @@ TIMEFRAME = read_optional_str("TIMEFRAME")
 SIZE = read_optional_int("SIZE")
 SL_PCT = read_optional_pct("SL_PCT")
 TP_PCT = read_optional_pct("TP_PCT")
+TRAIL_SL_PCT = read_optional_pct("TRAIL_SL_PCT")
+SIDE_MODE = (read_optional_str("SIDE_MODE", "both") or "both").lower()
 TICK = read_optional_float("TICK")
 DRY_RUN = read_bool("DRY_RUN")
 STRATEGY = read_optional_str("STRATEGY")
