@@ -17,6 +17,7 @@ CREATE TABLE IF NOT EXISTS users (
     api_key TEXT,
     api_secret_enc TEXT,
     is_active INTEGER NOT NULL DEFAULT 1,
+    is_admin INTEGER NOT NULL DEFAULT 0,
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
 );
@@ -132,6 +133,12 @@ def init_db():
             conn.execute("ALTER TABLE subscriptions ADD COLUMN trail_sl_pct REAL")
         if "side_mode" not in sub_cols:
             conn.execute("ALTER TABLE subscriptions ADD COLUMN side_mode TEXT NOT NULL DEFAULT 'both'")
+        user_cols = {
+            row["name"]
+            for row in conn.execute("PRAGMA table_info(users)").fetchall()
+        }
+        if "is_admin" not in user_cols:
+            conn.execute("ALTER TABLE users ADD COLUMN is_admin INTEGER NOT NULL DEFAULT 0")
 
 
 def get_meta(key):
@@ -252,6 +259,74 @@ def set_user_active(chat_id, active):
             (1 if active else 0, now, user["id"]),
         )
     return get_user_by_chat_id(chat_id)
+
+
+def set_user_admin(chat_id, is_admin=True):
+    user = ensure_user(chat_id)
+    now = _now_iso()
+    with _DB_LOCK, _connect() as conn:
+        conn.execute(
+            "UPDATE users SET is_admin = ?, updated_at = ? WHERE id = ?",
+            (1 if is_admin else 0, now, user["id"]),
+        )
+    return get_user_by_chat_id(chat_id)
+
+
+def find_user(identifier):
+    """Find user by numeric id, telegram_chat_id, or @username."""
+    init_db()
+    text = str(identifier).strip()
+    clean_username = text.lstrip("@").lower()
+    with _DB_LOCK, _connect() as conn:
+        row = conn.execute(
+            "SELECT * FROM users WHERE telegram_chat_id = ?",
+            (text,),
+        ).fetchone()
+        if row is None and text.isdigit():
+            row = conn.execute(
+                "SELECT * FROM users WHERE id = ?",
+                (int(text),),
+            ).fetchone()
+        if row is None and clean_username:
+            row = conn.execute(
+                "SELECT * FROM users WHERE LOWER(telegram_username) = ?",
+                (clean_username,),
+            ).fetchone()
+    return dict(row) if row else None
+
+
+def list_users_with_stats(status_filter="all"):
+    """Return users with subscription counts and trade P&L stats."""
+    init_db()
+    with _DB_LOCK, _connect() as conn:
+        rows = conn.execute(
+            """
+            SELECT
+                u.*,
+                (SELECT COUNT(*) FROM subscriptions s WHERE s.user_id = u.id AND s.is_active = 1) AS sub_count,
+                (SELECT COUNT(*) FROM trades t WHERE t.user_id = u.id AND t.status = 'open') AS open_trades,
+                (SELECT COUNT(*) FROM trades t WHERE t.user_id = u.id AND t.status = 'closed' AND t.pnl IS NOT NULL) AS closed_trades,
+                (SELECT COUNT(*) FROM trades t WHERE t.user_id = u.id AND t.status = 'closed' AND t.pnl > 0) AS wins,
+                (SELECT COUNT(*) FROM trades t WHERE t.user_id = u.id AND t.status = 'closed' AND t.pnl < 0) AS losses,
+                COALESCE((SELECT SUM(t.pnl) FROM trades t WHERE t.user_id = u.id AND t.status = 'closed'), 0.0) AS total_pnl
+            FROM users u
+            ORDER BY u.id ASC
+            """
+        ).fetchall()
+
+    results = []
+    for row in rows:
+        item = dict(row)
+        has_key = bool(item.get("api_key") and item.get("api_secret_enc"))
+        is_actively_trading = bool(item.get("is_active")) and has_key
+        item["has_api_key"] = has_key
+        item["is_actively_trading"] = is_actively_trading
+        if status_filter == "active" and not is_actively_trading:
+            continue
+        if status_filter == "inactive" and is_actively_trading:
+            continue
+        results.append(item)
+    return results
 
 
 def upsert_subscription(
@@ -875,5 +950,176 @@ def format_report(strategy=None, title="📈 STRATEGY P&L REPORT", user_id=None)
             f"💰 Total: Trades={total_closed} | W={total_wins} / L={total_losses} "
             f"({overall_wr:.1f}%) | Net PnL={format_usd_inr(grand_pnl)}"
         )
+
+    return "\n".join(lines)
+
+
+def format_users_list(status_filter="all"):
+    """Format an admin summary list of all, active, or inactive users."""
+    users = list_users_with_stats(status_filter=status_filter)
+    titles = {
+        "all": f"👥 All Users ({len(users)})",
+        "active": f"🟢 Active Users ({len(users)})",
+        "inactive": f"⏸️ Inactive Users ({len(users)})",
+    }
+    header = titles.get(status_filter, titles["all"])
+    if not users:
+        return f"{header}\n⚪ No users found."
+
+    lines = [header, ""]
+    for u in users:
+        if u["is_actively_trading"]:
+            badge = "🟢 Active"
+        elif u["is_active"] and not u["has_api_key"]:
+            badge = "🟡 No Key"
+        else:
+            badge = "⏸️ Paused"
+        admin_tag = " 👑 ADMIN" if u.get("is_admin") else ""
+        handle = f"@{u['telegram_username']}" if u.get("telegram_username") else (u.get("first_name") or "User")
+        key_mask = crypto.mask_key(u.get("api_key"))
+        lines.append(f"• #{u['id']} {handle} ({u['telegram_chat_id']}){admin_tag} | {badge}")
+        lines.append(
+            f"  🔑 {key_mask} | ⚙️ Subs: {u['sub_count']} | 📌 Open: {u['open_trades']} | "
+            f"📦 Closed: {u['closed_trades']} ({u['wins']}W/{u['losses']}L) | "
+            f"💰 {format_usd_inr(u['total_pnl'])}"
+        )
+    return "\n".join(lines)
+
+
+def _matches_coin(symbol, coin_filter):
+    if not coin_filter:
+        return True
+    target = coin_filter.strip().upper()
+    return symbol.upper() == target or _coin_label(symbol).upper() == target
+
+
+def format_admin_report(user_identifier=None, strategy=None, coin=None, open_prices=None):
+    """Format a detailed admin report across all users, or filtered by user, strategy, or coin."""
+    init_db()
+    if user_identifier is not None:
+        u = find_user(user_identifier)
+        if not u:
+            return f"❌ User not found: {user_identifier}"
+        handle = f"@{u['telegram_username']}" if u.get("telegram_username") else (u.get("first_name") or "User")
+        badge = "🟢 Active" if (u["is_active"] and u.get("api_key")) else ("🟡 No Key" if u["is_active"] else "⏸️ Paused")
+        admin_tag = " 👑 ADMIN" if u.get("is_admin") else ""
+        subs = get_user_subscriptions(u["id"])
+        lines = [
+            f"👤 Admin User Report: #{u['id']} {handle} ({u['telegram_chat_id']}){admin_tag}",
+            f"Status: {badge} | 🔑 {crypto.mask_key(u.get('api_key'))} | ⚙️ Subscriptions: {len(subs)}",
+            "",
+            format_daily_report(open_prices=open_prices, user_id=u["id"]),
+            "",
+            format_report(title="📈 USER ALL-TIME SUMMARY", user_id=u["id"]),
+        ]
+        return "\n".join(lines)
+
+    closed = [
+        t for t in get_closed_trades(strategy=strategy)
+        if _matches_coin(t["symbol"], coin)
+    ]
+    opened = [
+        t for t in get_open_trades()
+        if (not strategy or t["strategy"] == strategy) and _matches_coin(t["symbol"], coin)
+    ]
+
+    scope = "All Users"
+    if strategy and coin:
+        scope = f"Strategy: {strategy} | Coin: {coin.upper()}"
+    elif strategy:
+        scope = f"Strategy: {strategy}"
+    elif coin:
+        scope = f"Coin: {coin.upper()}"
+
+    all_users = list_users_with_stats("all")
+    active_count = sum(1 for u in all_users if u["is_actively_trading"])
+    inactive_count = len(all_users) - active_count
+    user_lookup = {u["id"]: u for u in all_users}
+
+    total_closed = len(closed)
+    wins = sum(1 for t in closed if t["pnl"] > 0)
+    losses = sum(1 for t in closed if t["pnl"] < 0)
+    win_rate = (wins / total_closed * 100.0) if total_closed else 0.0
+    total_pnl = sum(t["pnl"] for t in closed)
+
+    lines = [
+        f"👑 ADMIN DETAILED REPORT ({scope})",
+        f"👥 Users: {len(all_users)} total (🟢 {active_count} active · ⏸️ {inactive_count} inactive)",
+        f"📦 Closed Trades: {total_closed} · {wins} won · {losses} lost ({win_rate:.1f}%) | 📌 Open: {len(opened)}",
+        f"{_pnl_dot(total_pnl)} Net PnL: {format_usd_inr(total_pnl)}",
+    ]
+
+    if not closed and not opened:
+        lines.append("\n⚪ No matching trades recorded yet.")
+        return "\n".join(lines)
+
+    by_strategy = {}
+    by_coin = {}
+    by_user = {}
+
+    for t in closed:
+        s_entry = by_strategy.setdefault(t["strategy"], {"closed": 0, "open": 0, "wins": 0, "losses": 0, "pnl": 0.0})
+        s_entry["closed"] += 1
+        s_entry["pnl"] += t["pnl"]
+        if t["pnl"] > 0:
+            s_entry["wins"] += 1
+        elif t["pnl"] < 0:
+            s_entry["losses"] += 1
+
+        c_key = _coin_label(t["symbol"])
+        c_entry = by_coin.setdefault(c_key, {"closed": 0, "open": 0, "wins": 0, "losses": 0, "pnl": 0.0})
+        c_entry["closed"] += 1
+        c_entry["pnl"] += t["pnl"]
+        if t["pnl"] > 0:
+            c_entry["wins"] += 1
+        elif t["pnl"] < 0:
+            c_entry["losses"] += 1
+
+        u_entry = by_user.setdefault(t["user_id"], {"closed": 0, "open": 0, "wins": 0, "losses": 0, "pnl": 0.0})
+        u_entry["closed"] += 1
+        u_entry["pnl"] += t["pnl"]
+        if t["pnl"] > 0:
+            u_entry["wins"] += 1
+        elif t["pnl"] < 0:
+            u_entry["losses"] += 1
+
+    for t in opened:
+        by_strategy.setdefault(t["strategy"], {"closed": 0, "open": 0, "wins": 0, "losses": 0, "pnl": 0.0})["open"] += 1
+        by_coin.setdefault(_coin_label(t["symbol"]), {"closed": 0, "open": 0, "wins": 0, "losses": 0, "pnl": 0.0})["open"] += 1
+        by_user.setdefault(t["user_id"], {"closed": 0, "open": 0, "wins": 0, "losses": 0, "pnl": 0.0})["open"] += 1
+
+    if by_strategy:
+        lines.append("")
+        lines.append("⚙️ By Strategy:")
+        for name, info in sorted(by_strategy.items(), key=lambda x: (-x[1]["pnl"], x[0])):
+            wr = (info["wins"] / info["closed"] * 100.0) if info["closed"] else 0.0
+            lines.append(
+                f"  • {name}: Closed={info['closed']} (Open={info['open']}) | "
+                f"{info['wins']}W/{info['losses']}L ({wr:.1f}%) | {format_usd_inr(info['pnl'])}"
+            )
+
+    if by_coin:
+        lines.append("")
+        lines.append("🪙 By Coin:")
+        for cname, info in sorted(by_coin.items(), key=lambda x: (-x[1]["pnl"], x[0])):
+            wr = (info["wins"] / info["closed"] * 100.0) if info["closed"] else 0.0
+            lines.append(
+                f"  • {cname}: Closed={info['closed']} (Open={info['open']}) | "
+                f"{info['wins']}W/{info['losses']}L ({wr:.1f}%) | {format_usd_inr(info['pnl'])}"
+            )
+
+    if by_user:
+        lines.append("")
+        lines.append("👤 By User:")
+        for uid, info in sorted(by_user.items(), key=lambda x: (-x[1]["pnl"], x[0])):
+            u = user_lookup.get(uid)
+            if u:
+                label = f"#{uid} @{u['telegram_username']}" if u.get("telegram_username") else f"#{uid} ({u['telegram_chat_id']})"
+            else:
+                label = f"#{uid}"
+            lines.append(
+                f"  • {label}: Closed={info['closed']} (Open={info['open']}) | "
+                f"{info['wins']}W/{info['losses']}L | {format_usd_inr(info['pnl'])}"
+            )
 
     return "\n".join(lines)

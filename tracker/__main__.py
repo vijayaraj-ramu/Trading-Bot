@@ -1,4 +1,4 @@
-"""CLI report for day-wise and strategy trade counts & P&L."""
+"""CLI report for day-wise, strategy, and admin trade counts & P&L."""
 
 import argparse
 
@@ -7,17 +7,23 @@ from notifications import notify
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Show day-wise and per-strategy trade P&L.")
+    parser = argparse.ArgumentParser(description="Show day-wise, per-strategy, and admin trade P&L.")
     parser.add_argument("--date", help="Date for daily report (YYYY-MM-DD, defaults to today).")
     parser.add_argument("--all", action="store_true", help="Show all-time strategy summary instead of daily.")
     parser.add_argument("--strategy", help="Filter report to one strategy name.")
     parser.add_argument("--chat-id", help="Filter report to a specific Telegram chat ID.")
+    parser.add_argument("--set-admin", help="Promote a Telegram chat ID to admin (is_admin=1).")
     parser.add_argument(
         "--telegram",
         action="store_true",
         help="Also send the report to Telegram.",
     )
     args = parser.parse_args()
+
+    if args.set_admin:
+        user = tracker.set_user_admin(args.set_admin, is_admin=True)
+        print(f"Admin enabled for user #{user['id']} (chat_id={user['telegram_chat_id']}, is_admin={user['is_admin']}).")
+        return 0
 
     user_id = None
     if args.chat_id:

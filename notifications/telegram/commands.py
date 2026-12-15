@@ -312,7 +312,26 @@ def _finish_wizard(chat_id, user_id, wiz, on_change_fn=None, message_id=None):
     _send_or_edit(chat_id, message_id, summary)
 
 
-def _help_text(strategies, timeframes):
+def _send_chunked(chat_id, text, limit=3900):
+    if len(text) <= limit:
+        send_message(text, chat_id=chat_id)
+        return
+    chunk = []
+    size = 0
+    for line in text.splitlines():
+        add_len = len(line) + 1
+        if chunk and size + add_len > limit:
+            send_message("\n".join(chunk), chat_id=chat_id)
+            chunk = [line]
+            size = add_len
+        else:
+            chunk.append(line)
+            size += add_len
+    if chunk:
+        send_message("\n".join(chunk), chat_id=chat_id)
+
+
+def _help_text(strategies, timeframes, is_admin=False):
     ip_hint = app_config.SERVER_PUBLIC_IP
     lines = [
         "🤖 Trading-Bot Commands",
@@ -343,6 +362,18 @@ def _help_text(strategies, timeframes):
         "❌ /cancel - Cancel current setup",
         "🔌 /disconnect - Remove your stored API key",
     ])
+    if is_admin:
+        lines.extend([
+            "",
+            "👑 Admin commands:",
+            "👥 /users - All users list",
+            "🟢 /active_users - Active users list",
+            "⏸️ /inactive_users - Inactive users list",
+            "📊 /report - Detailed report (all users)",
+            "👤 /report user <id|chat_id|@user> - By user",
+            "⚙️ /report strategy <name> - By strategy",
+            "🪙 /report coin <symbol> - By coin",
+        ])
     return "\n".join(lines)
 
 
@@ -519,6 +550,10 @@ def _handle_wizard_text(chat_id, user_id, text, on_change_fn=None):
         _finish_wizard(chat_id, user_id, wiz, on_change_fn=on_change_fn)
         return True
 
+    if step in {"direction", "strategy", "timeframe", "sl", "tp"}:
+        send_message("👆 Please tap one of the buttons above, or send /cancel.", chat_id=chat_id)
+        return True
+
     return False
 
 
@@ -561,7 +596,11 @@ def handle_update(
     )
 
     if not text.startswith("/"):
-        _handle_wizard_text(chat_id, user["id"], text, on_change_fn=on_change_fn)
+        if not _handle_wizard_text(chat_id, user["id"], text, on_change_fn=on_change_fn):
+            send_message(
+                _help_text(strategies, timeframes, is_admin=bool(user.get("is_admin"))),
+                chat_id=chat_id,
+            )
         return
 
     # Any slash command clears an in-progress wizard cleanly.
@@ -577,7 +616,10 @@ def handle_update(
     _clear_wizard(chat_id)
 
     if cmd in {"/start", "/help"}:
-        send_message(_help_text(strategies, timeframes), chat_id=chat_id)
+        send_message(
+            _help_text(strategies, timeframes, is_admin=bool(user.get("is_admin"))),
+            chat_id=chat_id,
+        )
         return
 
     if cmd == "/connect":
@@ -820,6 +862,45 @@ def handle_update(
     if cmd == "/pnl_all":
         report = tracker.format_report(user_id=user["id"])
         send_message(report, chat_id=chat_id)
+        return
+
+    if cmd in {"/users", "/active_users", "/inactive_users", "/report"}:
+        if not user.get("is_admin"):
+            send_message("⛔ Admin access required.", chat_id=chat_id)
+            return
+
+        if cmd == "/users":
+            _send_chunked(chat_id, tracker.format_users_list("all"))
+            return
+        if cmd == "/active_users":
+            _send_chunked(chat_id, tracker.format_users_list("active"))
+            return
+        if cmd == "/inactive_users":
+            _send_chunked(chat_id, tracker.format_users_list("inactive"))
+            return
+
+        open_prices = open_prices_fn() if open_prices_fn else None
+        if not args:
+            _send_chunked(chat_id, tracker.format_admin_report(open_prices=open_prices))
+            return
+        if len(args) == 2 and args[0].lower() == "user":
+            _send_chunked(chat_id, tracker.format_admin_report(user_identifier=args[1], open_prices=open_prices))
+            return
+        if len(args) == 2 and args[0].lower() == "strategy":
+            _send_chunked(chat_id, tracker.format_admin_report(strategy=args[1], open_prices=open_prices))
+            return
+        if len(args) == 2 and args[0].lower() == "coin":
+            _send_chunked(chat_id, tracker.format_admin_report(coin=args[1], open_prices=open_prices))
+            return
+
+        send_message(
+            "ℹ️ Usage:\n"
+            "/report\n"
+            "/report user <id|chat_id|@username>\n"
+            "/report strategy <name>\n"
+            "/report coin <symbol>",
+            chat_id=chat_id,
+        )
         return
 
     send_message("❓ Unknown command. Send /help to see available commands.", chat_id=chat_id)
