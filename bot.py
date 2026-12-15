@@ -8,6 +8,7 @@ import hmac
 import json
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta
 
 import pandas as pd
@@ -34,6 +35,8 @@ STRATEGIES = {
 }
 REVERSAL_STRATEGIES = {supertrend, supertrend_recovery}
 ERROR_NOTIFY_COOLDOWN = 300
+_PRODUCT_CACHE_LOCK = threading.Lock()
+_LATEST_PRICES_LOCK = threading.Lock()
 
 
 def api(method, path, params=None, body=None, auth=False, creds=None):
@@ -412,9 +415,23 @@ def _sub_to_symbol_config(sub):
 
 
 def _get_cached_product(symbol, product_cache, fallback_tick=None):
-    if symbol not in product_cache:
-        product_cache[symbol] = get_product_info(symbol, fallback_tick)
-    return product_cache[symbol]
+    with _PRODUCT_CACHE_LOCK:
+        cached = product_cache.get(symbol)
+    if cached is not None:
+        return cached
+    info = get_product_info(symbol, fallback_tick)
+    with _PRODUCT_CACHE_LOCK:
+        return product_cache.setdefault(symbol, info)
+
+
+def _snapshot_latest_prices(latest_prices):
+    with _LATEST_PRICES_LOCK:
+        return dict(latest_prices)
+
+
+def _set_latest_price(latest_prices, symbol, price):
+    with _LATEST_PRICES_LOCK:
+        latest_prices[symbol] = price
 
 
 def _notify_sub_error(sub, error):
@@ -517,16 +534,30 @@ def _run_stream_step(symbol, timeframe, stream_state, subs, product_cache):
             f"[{symbol} {timeframe} {strat_name}] close={price} signal={sig}",
         )
 
-    for sub in subs:
+    runnable = [sub for sub in subs if sub["strategy"] in signals]
+    if not runnable:
+        return
+
+    # Prime product info once per symbol when cold to avoid duplicate API lookups across users.
+    try:
+        _get_cached_product(symbol, product_cache, runnable[0].get("tick"))
+    except Exception:
+        pass
+
+    def _process_sub(sub):
         strat_name = sub["strategy"]
-        if strat_name not in signals:
-            continue
         try:
             product_info = _get_cached_product(symbol, product_cache, sub.get("tick"))
             _run_subscription_for_candle(sub, signals[strat_name], price, product_info)
         except Exception as exc:
             print(f"[user={sub['user_id']} {symbol}] Error:", exc)
             _notify_sub_error(sub, exc)
+
+    if len(runnable) == 1:
+        _process_sub(runnable[0])
+    else:
+        with ThreadPoolExecutor(max_workers=min(8, len(runnable))) as pool:
+            list(pool.map(_process_sub, runnable))
 
 
 def _daily_report_enabled():
@@ -553,13 +584,15 @@ def _next_daily_report_ts(hour, minute, now=None):
 
 
 def _get_latest_price(symbol, latest_prices):
-    if symbol in latest_prices and latest_prices[symbol] is not None:
-        return float(latest_prices[symbol])
+    with _LATEST_PRICES_LOCK:
+        cached = latest_prices.get(symbol)
+    if cached is not None:
+        return float(cached)
     for tf in ("15m", "5m", "1m"):
         df = get_candles(symbol, tf, n=5)
         if not df.empty:
             price = float(df["close"].iloc[-1])
-            latest_prices[symbol] = price
+            _set_latest_price(latest_prices, symbol, price)
             return price
     return None
 
@@ -600,7 +633,7 @@ def _telegram_poller_loop(latest_prices, wake_event):
                     price_fn=lambda sym: _get_latest_price(sym, latest_prices),
                     leverage_fn=_get_user_leverage,
                     balance_fn=_get_user_balance,
-                    open_prices_fn=lambda: dict(latest_prices),
+                    open_prices_fn=lambda: _snapshot_latest_prices(latest_prices),
                     on_change_fn=wake_event.set,
                 )
                 tracker.set_meta("tg_update_offset", offset)
@@ -629,9 +662,13 @@ def main():
     subs = tracker.get_active_subscriptions()
     print(f"Bot started | {config.BASE_URL} | active_subscriptions={len(subs)}")
     for user in tracker.list_users():
-        if user.get("is_active"):
+        if not user.get("is_active"):
+            continue
+        active_subs = tracker.get_user_subscriptions(user["id"], active_only=True)
+        has_key = bool(user.get("api_key") and user.get("api_secret_enc"))
+        if has_key or active_subs:
             notify(
-                f"🚀 BOT STARTED | Active subscriptions: {len(tracker.get_user_subscriptions(user['id'], active_only=True))}",
+                f"🚀 BOT STARTED | Active subscriptions: {len(active_subs)}",
                 chat_id=user["telegram_chat_id"],
             )
 
@@ -653,20 +690,38 @@ def main():
             if key not in grouped:
                 del stream_states[key]
 
+        due_streams = []
         for (symbol, timeframe), group_subs in grouped.items():
             st = stream_states.setdefault(
                 (symbol, timeframe),
-                {"last_candle": None, "last_price": None, "next_run": 0.0},
+                {"last_candle": None, "last_price": None, "next_run": 0.0, "errors": 0},
             )
-            if now < st["next_run"]:
-                continue
+            if now >= st["next_run"]:
+                due_streams.append((symbol, timeframe, st, group_subs))
+
+        def _run_due(item):
+            symbol, timeframe, st, group_subs = item
             try:
                 _run_stream_step(symbol, timeframe, st, group_subs, product_cache)
                 if st["last_price"] is not None:
-                    latest_prices[symbol] = st["last_price"]
+                    _set_latest_price(latest_prices, symbol, st["last_price"])
+                st["errors"] = 0
+                st["next_run"] = next_run_time(TF_SECONDS[timeframe])
             except Exception as exc:
-                print(f"[{symbol} {timeframe}] Market Error:", exc)
-            st["next_run"] = next_run_time(TF_SECONDS[timeframe])
+                st["errors"] = st.get("errors", 0) + 1
+                backoff = min(60, 10 * st["errors"])
+                regular_next = next_run_time(TF_SECONDS[timeframe])
+                st["next_run"] = min(regular_next, time.time() + backoff)
+                print(
+                    f"[{symbol} {timeframe}] Market Error (retry in {int(max(1, st['next_run'] - time.time()))}s):",
+                    exc,
+                )
+
+        if len(due_streams) == 1:
+            _run_due(due_streams[0])
+        elif due_streams:
+            with ThreadPoolExecutor(max_workers=min(4, len(due_streams))) as pool:
+                list(pool.map(_run_due, due_streams))
 
         if daily_enabled and time.time() >= next_report_at:
             for user in tracker.list_users():
@@ -675,7 +730,7 @@ def main():
                 if user.get("api_key") or has_subs or has_trades:
                     notify(
                         tracker.format_daily_report(
-                            open_prices=dict(latest_prices),
+                            open_prices=_snapshot_latest_prices(latest_prices),
                             user_id=user["id"],
                         ),
                         chat_id=user["telegram_chat_id"],
