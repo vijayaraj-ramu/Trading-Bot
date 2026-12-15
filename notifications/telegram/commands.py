@@ -557,6 +557,23 @@ def _handle_wizard_text(chat_id, user_id, text, on_change_fn=None):
     return False
 
 
+def _handle_my_chat_member(upd, on_change_fn=None):
+    """Mark a private-chat user inactive if they block or stop the bot."""
+    chat = upd.get("chat") or {}
+    chat_id = chat.get("id")
+    if not chat_id or chat.get("type", "private") != "private":
+        return
+    new_status = ((upd.get("new_chat_member") or {}).get("status") or "").lower()
+    if new_status in {"kicked", "left"}:
+        _clear_wizard(chat_id)
+        existing = tracker.get_user_by_chat_id(chat_id)
+        if existing and existing.get("is_active"):
+            tracker.set_user_active(chat_id, False)
+            print(f"[telegram] User {chat_id} blocked/stopped the bot; marked inactive.")
+            if on_change_fn:
+                on_change_fn()
+
+
 def handle_update(
     update,
     verify_creds_fn,
@@ -569,7 +586,11 @@ def handle_update(
     open_prices_fn=None,
     on_change_fn=None,
 ):
-    """Process one Telegram update (message or callback_query)."""
+    """Process one Telegram update (message, callback_query, or my_chat_member)."""
+    if "my_chat_member" in update:
+        _handle_my_chat_member(update["my_chat_member"], on_change_fn=on_change_fn)
+        return
+
     if "callback_query" in update:
         _handle_callback(
             update["callback_query"],
