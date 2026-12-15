@@ -758,8 +758,8 @@ def format_daily_report(report_date=None, strategy=None, open_prices=None, user_
     day_even = sum(1 for t in day_trades if t["pnl"] == 0)
 
     lines.append(f"{_pnl_dot(day_pnl)} P&L: {format_usd_inr(day_pnl)}")
-    lines.append(f"Trades opened: {opened_today}")
-    closed_summary = f"Trades closed: {len(day_trades)} · {day_wins} won · {day_losses} lost"
+    lines.append(f"🟢 Trades opened: {opened_today}")
+    closed_summary = f"📦 Trades closed: {len(day_trades)} · {day_wins} won · {day_losses} lost"
     if day_even:
         closed_summary += f" · {day_even} even"
     lines.append(closed_summary)
@@ -767,8 +767,8 @@ def format_daily_report(report_date=None, strategy=None, open_prices=None, user_
     if day_trades:
         best = max(day_trades, key=lambda t: t["pnl"])
         worst = min(day_trades, key=lambda t: t["pnl"])
-        lines.append(f"Best: {_trade_label(best)} {format_usd_inr(best['pnl'])}")
-        lines.append(f"Worst: {_trade_label(worst)} {format_usd_inr(worst['pnl'])}")
+        lines.append(f"🏆 Best: {_trade_label(best)} {format_usd_inr(best['pnl'])}")
+        lines.append(f"📉 Worst: {_trade_label(worst)} {format_usd_inr(worst['pnl'])}")
 
         by_coin = {}
         by_strategy = {}
@@ -790,19 +790,19 @@ def format_daily_report(report_date=None, strategy=None, open_prices=None, user_
             f"{coin} ({info['count']}) {format_usd_inr(info['pnl'])}"
             for coin, info in by_coin.items()
         ]
-        lines.append("By coin: " + " · ".join(coin_parts))
+        lines.append("🪙 By coin: " + " · ".join(coin_parts))
 
         strat_parts = [
             f"{name} ({info['count']}) {format_usd_inr(info['pnl'])} ({info['wins']}W/{info['losses']}L)"
             for name, info in by_strategy.items()
         ]
-        lines.append("By strategy: " + " · ".join(strat_parts))
+        lines.append("⚙️ By strategy: " + " · ".join(strat_parts))
 
     month_pnl = sum(t["pnl"] for t in month_trades)
     all_pnl = sum(t["pnl"] for t in all_trades)
     lines.append("")
-    lines.append(f"This month: {format_usd_inr(month_pnl)} over {len(month_trades)} trades")
-    lines.append(f"All time: {format_usd_inr(all_pnl)} over {len(all_trades)} trades")
+    lines.append(f"📅 This month: {format_usd_inr(month_pnl)} over {len(month_trades)} trades")
+    lines.append(f"💰 All time: {format_usd_inr(all_pnl)} over {len(all_trades)} trades")
 
     open_trades = get_open_trades(user_id=user_id)
     if strategy:
@@ -810,9 +810,9 @@ def format_daily_report(report_date=None, strategy=None, open_prices=None, user_
 
     lines.append("")
     if not open_trades:
-        lines.append("Open trades: None")
+        lines.append("⚪ Open trades: None")
     else:
-        lines.append(f"Open trades ({len(open_trades)}):")
+        lines.append(f"📌 Open trades ({len(open_trades)}):")
         total_unrealized = 0.0
         has_any_price = False
         for t in open_trades:
@@ -833,11 +833,11 @@ def format_daily_report(report_date=None, strategy=None, open_prices=None, user_
     return "\n".join(lines)
 
 
-def format_report(strategy=None, title="STRATEGY P&L REPORT", user_id=None):
+def format_report(strategy=None, title="📈 STRATEGY P&L REPORT", user_id=None):
     """Format an all-time summary report of trade counts and P&L per strategy and symbol."""
     summaries = get_strategy_summary(strategy=strategy, user_id=user_id)
     if not summaries:
-        return f"{title}\nNo trades recorded yet."
+        return f"{title}\n⚪ No trades recorded yet."
 
     lines = [title]
     total_closed = 0
@@ -860,10 +860,10 @@ def format_report(strategy=None, title="STRATEGY P&L REPORT", user_id=None):
     sym_rows = get_symbol_summary(strategy=strategy, user_id=user_id)
     if sym_rows:
         lines.append("")
-        lines.append("By Symbol:")
+        lines.append("🪙 By Symbol:")
         for row in sym_rows:
             lines.append(
-                f"  {row['strategy']} | {row['symbol']}: "
+                f"  • {row['strategy']} | {row['symbol']}: "
                 f"Trades={row['closed_trades']} (W={row['wins']}/L={row['losses']}) | "
                 f"PnL={format_usd_inr(row['total_pnl'])}"
             )
@@ -872,7 +872,7 @@ def format_report(strategy=None, title="STRATEGY P&L REPORT", user_id=None):
         overall_wr = (total_wins / total_closed * 100.0) if total_closed else 0.0
         lines.append("")
         lines.append(
-            f"Total: Trades={total_closed} | W={total_wins} / L={total_losses} "
+            f"💰 Total: Trades={total_closed} | W={total_wins} / L={total_losses} "
             f"({overall_wr:.1f}%) | Net PnL={format_usd_inr(grand_pnl)}"
         )
 

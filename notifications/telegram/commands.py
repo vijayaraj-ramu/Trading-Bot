@@ -315,33 +315,33 @@ def _finish_wizard(chat_id, user_id, wiz, on_change_fn=None, message_id=None):
 def _help_text(strategies, timeframes):
     ip_hint = app_config.SERVER_PUBLIC_IP
     lines = [
-        "Trading-Bot Commands",
+        "🤖 Trading-Bot Commands",
         "",
-        "1. Create a Delta Exchange India API key (Trading only, NO Withdrawal).",
+        "1️⃣ Create a Delta Exchange India API key (Trading only, NO Withdrawal).",
     ]
     if ip_hint:
-        lines.append(f"2. Whitelist server IP: {ip_hint}")
+        lines.append(f"2️⃣ Whitelist server IP: {ip_hint}")
     else:
-        lines.append("2. Whitelist this bot server's IP on your Delta API key.")
+        lines.append("2️⃣ Whitelist this bot server's IP on your Delta API key.")
     lines.extend([
-        "3. Connect your API key:",
+        "3️⃣ Connect your API key:",
         "   /connect <API_KEY> <API_SECRET>",
-        "4. Configure a coin interactively (step-by-step):",
+        "4️⃣ Configure a coin interactively (step-by-step):",
         "   /set BTCUSD",
         "   (Or quick 1-line: /set BTCUSD supertrend_recovery 15m 10 [SL] [TP])",
         "",
-        f"Strategies: {', '.join(sorted(strategies))}",
-        f"Timeframes: {', '.join(timeframes)}",
+        f"📊 Strategies: {', '.join(sorted(strategies))}",
+        f"⏱️ Timeframes: {', '.join(timeframes)}",
         "",
-        "Other commands:",
-        "/status - Account & strategy settings",
-        "/pnl [YYYY-MM-DD] - Day-wise P&L report",
-        "/pnl_all - All-time strategy summary",
-        "/remove <SYMBOL> - Remove a symbol",
-        "/pause - Pause your trading",
-        "/resume - Resume your trading",
-        "/cancel - Cancel current setup",
-        "/disconnect - Remove your stored API key",
+        "💬 Other commands:",
+        "🟢 /status - Account & strategy settings",
+        "📅 /pnl [YYYY-MM-DD] - Day-wise P&L report",
+        "📈 /pnl_all - All-time strategy summary",
+        "🗑️ /remove <SYMBOL> - Remove a symbol",
+        "⏸️ /pause - Pause your trading",
+        "▶️ /resume - Resume your trading",
+        "❌ /cancel - Cancel current setup",
+        "🔌 /disconnect - Remove your stored API key",
     ])
     return "\n".join(lines)
 
@@ -373,12 +373,12 @@ def _handle_callback(
 
     if data == "wiz:cancel":
         _clear_wizard(chat_id)
-        _send_or_edit(chat_id, message_id, "Setup cancelled.")
+        _send_or_edit(chat_id, message_id, "❌ Setup cancelled.")
         return
 
     wiz = _get_wizard(chat_id)
     if not wiz:
-        send_message("Setup session expired. Send /set <SYMBOL> to start again.", chat_id=chat_id)
+        send_message("⌛ Setup session expired. Send /set <SYMBOL> to start again.", chat_id=chat_id)
         return
 
     parts = data.split(":")
@@ -450,7 +450,7 @@ def _handle_callback(
             _send_or_edit(
                 chat_id,
                 message_id,
-                f"Enter {label} % for {wiz['symbol']} (e.g. 1.5 or 1.5% for 1.5%, or 0 to skip):",
+                f"✏️ Enter {label} % for {wiz['symbol']} (e.g. 1.5 or 1.5% for 1.5%, or 0 to skip):",
             )
         return
 
@@ -465,7 +465,7 @@ def _handle_callback(
             _send_or_edit(
                 chat_id,
                 message_id,
-                f"Enter Take Profit % for {wiz['symbol']} (e.g. 2.5 or 2.5%, or 0 to skip):",
+                f"✏️ Enter Take Profit % for {wiz['symbol']} (e.g. 2.5 or 2.5%, or 0 to skip):",
             )
         else:
             wiz["tp_pct"] = float(val_str)
@@ -484,7 +484,7 @@ def _handle_wizard_text(chat_id, user_id, text, on_change_fn=None):
             if size <= 0:
                 raise ValueError
         except ValueError:
-            send_message("Please enter a positive whole number for Lot Size (e.g. 10), or /cancel.", chat_id=chat_id)
+            send_message("⚠️ Please enter a positive whole number for Lot Size (e.g. 10), or /cancel.", chat_id=chat_id)
             return True
         wiz["size"] = size
         wiz["step"] = "sl"
@@ -496,7 +496,7 @@ def _handle_wizard_text(chat_id, user_id, text, on_change_fn=None):
         try:
             pct = _parse_wizard_pct(text)
         except ValueError as exc:
-            send_message(f"{exc} Try e.g. 1.5 or 1.5%, or 0 to skip.", chat_id=chat_id)
+            send_message(f"⚠️ {exc} Try e.g. 1.5 or 1.5%, or 0 to skip.", chat_id=chat_id)
             return True
         if wiz.get("custom_sl_kind") == "trail":
             wiz["trail_sl_pct"] = pct
@@ -513,7 +513,7 @@ def _handle_wizard_text(chat_id, user_id, text, on_change_fn=None):
         try:
             pct = _parse_wizard_pct(text)
         except ValueError as exc:
-            send_message(f"{exc} Try e.g. 2.5 or 2.5%, or 0 to skip.", chat_id=chat_id)
+            send_message(f"⚠️ {exc} Try e.g. 2.5 or 2.5%, or 0 to skip.", chat_id=chat_id)
             return True
         wiz["tp_pct"] = pct
         _finish_wizard(chat_id, user_id, wiz, on_change_fn=on_change_fn)
@@ -571,7 +571,7 @@ def handle_update(
 
     if cmd == "/cancel":
         _clear_wizard(chat_id)
-        send_message("Setup cancelled.", chat_id=chat_id)
+        send_message("❌ Setup cancelled.", chat_id=chat_id)
         return
 
     _clear_wizard(chat_id)
@@ -583,15 +583,15 @@ def handle_update(
     if cmd == "/connect":
         delete_message(chat_id, msg.get("message_id"))
         if len(args) != 2:
-            send_message("Usage: /connect <API_KEY> <API_SECRET>", chat_id=chat_id)
+            send_message("ℹ️ Usage: /connect <API_KEY> <API_SECRET>", chat_id=chat_id)
             return
         api_key, api_secret = args
         try:
             verify_creds_fn(api_key, api_secret)
         except Exception as exc:
             send_message(
-                f"API verification failed: {exc}\n"
-                "Check your API key/secret and confirm server IP whitelisting on Delta Exchange.",
+                f"❌ API verification failed: {exc}\n"
+                "🔍 Check your API key/secret and confirm server IP whitelisting on Delta Exchange.",
                 chat_id=chat_id,
             )
             return
@@ -599,8 +599,8 @@ def handle_update(
         if on_change_fn:
             on_change_fn()
         send_message(
-            f"Connected! Key {crypto.mask_key(api_key)} verified and encrypted.\n"
-            "Next: run /set BTCUSD to configure your strategy.",
+            f"✅ Connected! Key 🔑 {crypto.mask_key(api_key)} verified and encrypted.\n"
+            "⚙️ Next: run /set BTCUSD to configure your strategy.",
             chat_id=chat_id,
         )
         return
@@ -609,27 +609,27 @@ def handle_update(
         tracker.clear_user_credentials(chat_id)
         if on_change_fn:
             on_change_fn()
-        send_message("API credentials deleted and trading paused.", chat_id=chat_id)
+        send_message("🔌 API credentials deleted and trading paused.", chat_id=chat_id)
         return
 
     if cmd == "/pause":
         tracker.set_user_active(chat_id, False)
-        send_message("Trading paused for your account. Use /resume to continue.", chat_id=chat_id)
+        send_message("⏸️ Trading paused for your account. Use /resume to continue.", chat_id=chat_id)
         return
 
     if cmd == "/resume":
         if not (user.get("api_key") and user.get("api_secret_enc")):
-            send_message("Connect your API key first: /connect <API_KEY> <API_SECRET>", chat_id=chat_id)
+            send_message("⚠️ Connect your API key first: /connect <API_KEY> <API_SECRET>", chat_id=chat_id)
             return
         tracker.set_user_active(chat_id, True)
         if on_change_fn:
             on_change_fn()
-        send_message("Trading resumed for your account.", chat_id=chat_id)
+        send_message("▶️ Trading resumed for your account.", chat_id=chat_id)
         return
 
     if cmd == "/set":
         if not args:
-            send_message("Send /set <SYMBOL>, for example: /set BTCUSD", chat_id=chat_id)
+            send_message("ℹ️ Send /set <SYMBOL>, for example: /set BTCUSD", chat_id=chat_id)
             return
 
         symbol = args[0].upper()
@@ -637,7 +637,7 @@ def handle_update(
             pid, tick, contract_value = product_fn(symbol)
             live_price = float(price_fn(symbol)) if price_fn else None
         except Exception as exc:
-            send_message(f"Could not load {symbol} from Delta Exchange: {exc}", chat_id=chat_id)
+            send_message(f"❌ Could not load {symbol} from Delta Exchange: {exc}", chat_id=chat_id)
             return
 
         user_leverage = leverage_fn(pid, user) if leverage_fn else None
@@ -647,7 +647,7 @@ def handle_update(
 
         if len(args) == 1:
             if live_price is None:
-                send_message(f"Could not fetch latest price for {symbol}. Try again shortly.", chat_id=chat_id)
+                send_message(f"⚠️ Could not fetch latest price for {symbol}. Try again shortly.", chat_id=chat_id)
                 return
             wiz = {
                 "step": "direction",
@@ -673,7 +673,7 @@ def handle_update(
         # Quick 1-line mode: /set <SYMBOL> <STRATEGY> <TIMEFRAME> <SIZE> [SL_PCT] [TP_PCT]
         if len(args) not in {4, 5, 6}:
             send_message(
-                "Use interactive setup: /set BTCUSD\n"
+                "ℹ️ Use interactive setup: /set BTCUSD\n"
                 "Or 1-line: /set <SYMBOL> <STRATEGY> <TIMEFRAME> <SIZE> [SL_PCT] [TP_PCT]",
                 chat_id=chat_id,
             )
@@ -681,23 +681,23 @@ def handle_update(
         strategy = args[1]
         timeframe = args[2]
         if strategy not in strategies:
-            send_message(f"Unknown strategy {strategy!r}. Choose: {', '.join(sorted(strategies))}", chat_id=chat_id)
+            send_message(f"⚠️ Unknown strategy {strategy!r}. Choose: {', '.join(sorted(strategies))}", chat_id=chat_id)
             return
         if timeframe not in timeframes:
-            send_message(f"Unsupported timeframe {timeframe!r}. Choose: {', '.join(timeframes)}", chat_id=chat_id)
+            send_message(f"⚠️ Unsupported timeframe {timeframe!r}. Choose: {', '.join(timeframes)}", chat_id=chat_id)
             return
         try:
             size = int(args[3])
             if size <= 0:
                 raise ValueError
         except ValueError:
-            send_message("SIZE must be a positive whole number.", chat_id=chat_id)
+            send_message("⚠️ SIZE must be a positive whole number.", chat_id=chat_id)
             return
         try:
             sl_pct = _parse_optional_pct(args[4]) if len(args) >= 5 else None
             tp_pct = _parse_optional_pct(args[5]) if len(args) >= 6 else None
         except ValueError as exc:
-            send_message(str(exc), chat_id=chat_id)
+            send_message(f"⚠️ {exc}", chat_id=chat_id)
             return
 
         tracker.upsert_subscription(
@@ -744,22 +744,22 @@ def handle_update(
             )
         else:
             send_message(
-                f"Saved: {symbol} | {strategy} ({timeframe}) | size={size} | "
-                f"SL={sl_pct} | TP={tp_pct} | tick={tick}",
+                f"✅ Saved: {symbol} | {strategy} ({timeframe}) | 📦 size={size} | "
+                f"🛑 SL={sl_pct} | 🎯 TP={tp_pct} | tick={tick}",
                 chat_id=chat_id,
             )
         return
 
     if cmd == "/remove":
         if len(args) != 1:
-            send_message("Usage: /remove <SYMBOL>", chat_id=chat_id)
+            send_message("ℹ️ Usage: /remove <SYMBOL>", chat_id=chat_id)
             return
         symbol = args[0].upper()
         removed = tracker.remove_subscription(user["id"], symbol)
         if removed:
-            send_message(f"Removed {symbol} from your active strategies.", chat_id=chat_id)
+            send_message(f"🗑️ Removed {symbol} from your active strategies.", chat_id=chat_id)
         else:
-            send_message(f"No subscription found for {symbol}.", chat_id=chat_id)
+            send_message(f"ℹ️ No subscription found for {symbol}.", chat_id=chat_id)
         return
 
     if cmd == "/status":
@@ -806,7 +806,7 @@ def handle_update(
             try:
                 target_date = date.fromisoformat(args[0])
             except ValueError:
-                send_message("Usage: /pnl [YYYY-MM-DD]", chat_id=chat_id)
+                send_message("ℹ️ Usage: /pnl [YYYY-MM-DD]", chat_id=chat_id)
                 return
         open_prices = open_prices_fn() if open_prices_fn else None
         report = tracker.format_daily_report(
@@ -822,4 +822,4 @@ def handle_update(
         send_message(report, chat_id=chat_id)
         return
 
-    send_message("Unknown command. Send /help to see available commands.", chat_id=chat_id)
+    send_message("❓ Unknown command. Send /help to see available commands.", chat_id=chat_id)

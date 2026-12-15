@@ -198,29 +198,34 @@ def _build_close_notification(
     order_id=None,
     user_id=None,
 ):
+    side_icon = "📈" if closed_side == "LONG" else "📉"
+    pnl_icon = "⚪"
+    if closed_trade is not None:
+        pnl_icon = "🟢" if closed_trade["pnl"] > 0 else ("🔴" if closed_trade["pnl"] < 0 else "⚪")
+
     lines = [
-        f"{header} | {sym_cfg.symbol}",
-        f"Closed: {closed_side} | Size: {closed_size}",
-        f"Strategy: {sym_cfg.strategy} ({sym_cfg.timeframe})",
+        f"{pnl_icon} {header} | {sym_cfg.symbol}",
+        f"{side_icon} Closed: {closed_side} | 📦 Size: {closed_size}",
+        f"📊 Strategy: {sym_cfg.strategy} ({sym_cfg.timeframe})",
     ]
     if closed_trade is not None:
         pnl = closed_trade["pnl"]
         pnl_pct = closed_trade["pnl_pct"]
-        lines.append(f"Entry: {closed_trade['entry_price']} -> Exit: {exit_price}")
-        lines.append(f"PnL: {tracker.format_usd_inr(pnl)} ({pnl_pct:+.2f}%)")
+        lines.append(f"💱 Entry: {closed_trade['entry_price']} → Exit: {exit_price}")
+        lines.append(f"💰 PnL: {tracker.format_usd_inr(pnl)} ({pnl_pct:+.2f}%)")
     else:
-        lines.append(f"Ref Price: {exit_price}")
+        lines.append(f"💵 Ref Price: {exit_price}")
 
     if order_id is not None:
-        lines.append(f"Order ID: {order_id}")
+        lines.append(f"🆔 Order ID: {order_id}")
 
     summaries = tracker.get_strategy_summary(sym_cfg.strategy, user_id=user_id)
     if summaries:
         s = summaries[0]
         lines.append(
-            f"Stats ({s['strategy']}): Trades={s['closed_trades']} | "
+            f"📈 Stats ({s['strategy']}): {s['closed_trades']} trades | "
             f"W={s['wins']} / L={s['losses']} ({s['win_rate']:.1f}%) | "
-            f"Net PnL={tracker.format_usd_inr(s['total_pnl'])}"
+            f"Net={tracker.format_usd_inr(s['total_pnl'])}"
         )
     return "\n".join(lines)
 
@@ -373,15 +378,16 @@ def execute_signal(
         order_id=order_id,
         user_id=user_id,
     )
+    side_icon = "📈" if side == "buy" else "📉"
     order_lines = [
-        f"ORDER OPENED | {sym_cfg.symbol}",
-        f"Side: {side.upper()} | Size: {sym_cfg.size}",
-        f"Strategy: {sym_cfg.strategy} ({sym_cfg.timeframe})",
-        f"Entry Price: {entry_price}",
-        f"SL: {sl_label or 'None'} | TP: {tp_price or 'None'}",
+        f"{side_icon} ORDER OPENED | {sym_cfg.symbol}",
+        f"Side: {side.upper()} | 📦 Size: {sym_cfg.size}",
+        f"📊 Strategy: {sym_cfg.strategy} ({sym_cfg.timeframe})",
+        f"💵 Entry Price: {entry_price}",
+        f"🛑 SL: {sl_label or 'None'} | 🎯 TP: {tp_price or 'None'}",
     ]
     if order_id is not None:
-        order_lines.append(f"Order ID: {order_id}")
+        order_lines.append(f"🆔 Order ID: {order_id}")
     notify("\n".join(order_lines), chat_id=chat_id)
     return sym_cfg.size if side == "buy" else -sym_cfg.size
 
@@ -422,9 +428,9 @@ def _notify_sub_error(sub, error):
     tracker.update_subscription_state(sub["id"], last_error=message, last_error_at=now)
     notify(
         "\n".join([
-            f"BOT ERROR | {sub['symbol']}",
-            f"Strategy: {sub['strategy']} ({sub['timeframe']})",
-            f"Error: {message}",
+            f"🚨 BOT ERROR | {sub['symbol']}",
+            f"📊 Strategy: {sub['strategy']} ({sub['timeframe']})",
+            f"⚠️ Error: {message}",
         ]),
         chat_id=sub["telegram_chat_id"],
     )

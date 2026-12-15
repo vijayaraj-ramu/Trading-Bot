@@ -12,7 +12,7 @@ def main():
     parser.add_argument("--chat-id", help="Target Telegram chat ID (defaults to registered users).")
     args = parser.parse_args()
 
-    text = " ".join(args.message).strip() or "Trading-Bot Telegram test message"
+    text = " ".join(args.message).strip() or "🤖 Trading-Bot Telegram test message"
 
     if args.chat_id:
         send_message(text, chat_id=args.chat_id)
