@@ -837,8 +837,8 @@ def handle_update(
                 )
                 tp_text = f"🎯 TP {_pct_label(s['tp_pct'])}" if s.get("tp_pct") is not None else "🚫 TP None"
                 lines.append(f"• {s['symbol']}: {s['strategy']} ({s['timeframe']})")
-                lines.append(f"  {mode_text} | 📦 Size: {s['size']} | {pos_text}")
-                lines.append(f"  {sl_text} | {tp_text}")
+                lines.append(f"  {mode_text} | 📦 Size: {s['size']} | {sl_text} | {tp_text}")
+                lines.append(f"  {pos_text}")
         send_message("\n".join(lines), chat_id=chat_id)
         return
 
