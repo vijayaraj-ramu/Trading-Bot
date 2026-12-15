@@ -241,7 +241,7 @@ def place_order(product_id, side, price, sym_cfg, tick, creds=None):
     tp_price = None
     if sym_cfg.trail_sl_pct is not None:
         trail_amt = max(tick, rt(price * sym_cfg.trail_sl_pct, tick))
-        signed_trail = trail_amt if side == "buy" else -trail_amt
+        signed_trail = -trail_amt if side == "buy" else trail_amt
         body["bracket_trail_amount"] = str(signed_trail)
         sl_label = f"Trail {trail_amt} ({sym_cfg.trail_sl_pct * 100:.2f}%)"
     elif sym_cfg.sl_pct is not None:
