@@ -5,12 +5,11 @@ from pathlib import Path
 
 from cryptography.fernet import Fernet
 
-import config as app_config
 from . import config as tracker_config
 
 
 def _load_or_create_key():
-    env_key = os.getenv("ENCRYPTION_KEY") or app_config.read_optional_str("ENCRYPTION_KEY")
+    env_key = os.getenv("ENCRYPTION_KEY")
     if env_key:
         return env_key.encode()
 

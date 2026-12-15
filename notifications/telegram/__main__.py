@@ -1,21 +1,32 @@
 """CLI entrypoint to send a test Telegram notification."""
 
-import sys
+import argparse
 
-import config as app_config
-from . import config, send_message
+import tracker
+from . import send_message
 
 
 def main():
-    message = " ".join(sys.argv[1:]).strip() or "Trading-Bot Telegram test message"
-    if not config.ENABLED:
-        print(f"Telegram disabled (TELEGRAM_ENABLED=false in {app_config.env_file.name}).")
+    parser = argparse.ArgumentParser(description="Send a test Telegram message.")
+    parser.add_argument("message", nargs="*", help="Optional message text.")
+    parser.add_argument("--chat-id", help="Target Telegram chat ID (defaults to registered users).")
+    args = parser.parse_args()
+
+    text = " ".join(args.message).strip() or "Trading-Bot Telegram test message"
+
+    if args.chat_id:
+        send_message(text, chat_id=args.chat_id)
+        print(f"Telegram test message sent to {args.chat_id}.")
+        return 0
+
+    users = tracker.list_users()
+    if not users:
+        print("No registered Telegram users yet. Open your bot in Telegram and send /start first.")
         return 1
-    if not (config.BOT_TOKEN and config.CHAT_ID):
-        print(f"Missing TELEGRAM_BOT_TOKEN or TELEGRAM_CHAT_ID in {app_config.env_file.name}.")
-        return 1
-    send_message(message)
-    print("Telegram test message sent.")
+
+    for user in users:
+        send_message(text, chat_id=user["telegram_chat_id"])
+        print(f"Telegram test message sent to {user['telegram_chat_id']}.")
     return 0
 
 

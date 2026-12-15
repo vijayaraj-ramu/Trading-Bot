@@ -19,7 +19,6 @@ from .db import (
     record_close,
     record_open,
     remove_subscription,
-    seed_default_user_from_env,
     set_meta,
     set_user_active,
     set_user_credentials,

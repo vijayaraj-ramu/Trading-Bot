@@ -4,7 +4,6 @@ import sqlite3
 import threading
 from datetime import date, datetime
 
-import config as app_config
 from . import config, crypto
 
 _DB_LOCK = threading.RLock()
@@ -387,38 +386,6 @@ def update_subscription_state(
             f"UPDATE subscriptions SET {', '.join(updates)} WHERE id = ?",
             tuple(params),
         )
-
-
-def seed_default_user_from_env():
-    """Seed the initial owner user from .env once when the users table is empty."""
-    init_db()
-    with _DB_LOCK, _connect() as conn:
-        existing = conn.execute("SELECT COUNT(*) AS cnt FROM users").fetchone()["cnt"]
-        if existing > 0:
-            return False
-
-    chat_id = app_config.read_optional_str("TELEGRAM_CHAT_ID")
-    if not (chat_id and app_config.API_KEY and app_config.API_SECRET):
-        return False
-
-    user = set_user_credentials(chat_id, app_config.API_KEY, app_config.API_SECRET)
-    for sym_cfg in app_config.SYMBOLS:
-        upsert_subscription(
-            user["id"],
-            sym_cfg.symbol,
-            sym_cfg.strategy,
-            sym_cfg.timeframe,
-            sym_cfg.size,
-            sl_pct=sym_cfg.sl_pct,
-            tp_pct=sym_cfg.tp_pct,
-            tick=sym_cfg.tick,
-            side_mode=sym_cfg.side_mode,
-            trail_sl_pct=sym_cfg.trail_sl_pct,
-        )
-    # Assign any legacy user_id=0 trades created before multi-user migration to this owner.
-    with _DB_LOCK, _connect() as conn:
-        conn.execute("UPDATE trades SET user_id = ? WHERE user_id = 0", (user["id"],))
-    return True
 
 
 def get_open_trade(symbol, user_id=None):

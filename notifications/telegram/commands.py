@@ -1,7 +1,6 @@
 """Telegram bot command router and interactive /set setup wizard."""
 
 import json
-import os
 from datetime import date
 
 import config as app_config
@@ -84,6 +83,24 @@ def _margin_info(wiz, notional):
     if lev and lev > 0:
         return f"{lev:g}x Margin: {_format_amt(notional / lev)}"
     return f"~10x Margin: {_format_amt(notional / 10)}"
+
+
+def _required_margin(wiz, notional):
+    lev = wiz.get("leverage")
+    lev_val = lev if (lev and lev > 0) else 10.0
+    return notional / lev_val
+
+
+def _balance_warning_lines(wiz, notional):
+    avail = wiz.get("available_balance")
+    if avail is None:
+        return []
+    req_margin = _required_margin(wiz, notional)
+    if req_margin > avail:
+        return [
+            "⚠️ Margin Check: Insufficient balance — reduce Lot Size or adjust leverage on Delta."
+        ]
+    return ["Margin Check: ✅ Sufficient balance"]
 
 
 def _sl_summary_line(wiz, notional):
@@ -174,11 +191,19 @@ def _prompt_size(chat_id, wiz, message_id=None):
     lev = wiz.get("leverage")
     lev_val = lev if (lev and lev > 0) else 10.0
     lev_tag = f"{lev_val:g}x" if (lev and lev > 0) else "~10x"
+    avail = wiz.get("available_balance")
+
     preview_lots = [1, 5, 10, 25]
-    preview_lines = [
-        f"• {n} lot{'s' if n > 1 else ''}: Value {_format_amt(n * one_lot)} | {lev_tag} Margin {_format_amt((n * one_lot) / lev_val)}"
-        for n in preview_lots
-    ]
+    preview_lines = []
+    for n in preview_lots:
+        margin_req = (n * one_lot) / lev_val
+        status = ""
+        if avail is not None:
+            status = " ⚠️" if margin_req > avail else " ✅"
+        preview_lines.append(
+            f"• {n} lot{'s' if n > 1 else ''}: Value {_format_amt(n * one_lot)} | {lev_tag} Margin {_format_amt(margin_req)}{status}"
+        )
+
     text = "\n".join([
         f"⚙️ Setup {wiz['symbol']} | {wiz['strategy']} ({wiz['timeframe']})",
         f"Price: ${wiz['price']:,.4f} | 1 Lot = {_format_amt(one_lot)}",
@@ -207,6 +232,7 @@ def _prompt_sl(chat_id, wiz, message_id=None):
     text = "\n".join([
         f"⚙️ Setup {wiz['symbol']} | {wiz['strategy']} ({wiz['timeframe']})",
         f"Lot Size: {wiz['size']} · Value: {_format_amt(notional)} · {_margin_info(wiz, notional)}",
+        *_balance_warning_lines(wiz, notional),
         "",
         "Step 5/6: Choose Stop Loss (Fixed, Trailing, or Skip):",
         f"• 1% Risk = ~{_format_amt(notional * 0.01)} | 2% Risk = ~{_format_amt(notional * 0.02)}",
@@ -279,6 +305,7 @@ def _finish_wizard(chat_id, user_id, wiz, on_change_fn=None, message_id=None):
         f"Direction: {DIRECTION_LABELS[wiz.get('side_mode', 'both')]}",
         f"Strategy: {wiz['strategy']} ({wiz['timeframe']})",
         f"Lot Size: {wiz['size']} · Value: {_format_amt(notional)} · {_margin_info(wiz, notional)}",
+        *_balance_warning_lines(wiz, notional),
         _sl_summary_line(wiz, notional),
         _tp_summary_line(wiz, notional),
     ])
@@ -286,9 +313,9 @@ def _finish_wizard(chat_id, user_id, wiz, on_change_fn=None, message_id=None):
 
 
 def _help_text(strategies, timeframes):
-    ip_hint = os.getenv("SERVER_PUBLIC_IP") or app_config.read_optional_str("SERVER_PUBLIC_IP")
+    ip_hint = app_config.SERVER_PUBLIC_IP
     lines = [
-        "Trading-Bot Multi-User Commands",
+        "Trading-Bot Commands",
         "",
         "1. Create a Delta Exchange India API key (Trading only, NO Withdrawal).",
     ]
@@ -503,6 +530,7 @@ def handle_update(
     timeframes,
     price_fn=None,
     leverage_fn=None,
+    balance_fn=None,
     open_prices_fn=None,
     on_change_fn=None,
 ):
@@ -613,6 +641,9 @@ def handle_update(
             return
 
         user_leverage = leverage_fn(pid, user) if leverage_fn else None
+        bal_info = balance_fn(user) if balance_fn else None
+        avail_bal = bal_info[0] if bal_info else None
+        bal_asset = bal_info[2] if bal_info else None
 
         if len(args) == 1:
             if live_price is None:
@@ -625,6 +656,8 @@ def handle_update(
                 "tick": tick,
                 "contract_value": contract_value,
                 "leverage": user_leverage,
+                "available_balance": avail_bal,
+                "balance_asset": bal_asset,
                 "side_mode": "both",
                 "strategy": None,
                 "timeframe": None,
@@ -689,6 +722,8 @@ def handle_update(
                 "price": live_price,
                 "contract_value": contract_value,
                 "leverage": user_leverage,
+                "available_balance": avail_bal,
+                "balance_asset": bal_asset,
                 "side_mode": "both",
                 "sl_pct": sl_pct,
                 "trail_sl_pct": None,
@@ -701,6 +736,7 @@ def handle_update(
                     f"Direction: {DIRECTION_LABELS['both']}",
                     f"Strategy: {strategy} ({timeframe})",
                     f"Lot Size: {size} · Value: {_format_amt(notional)} · {_margin_info(wiz_preview, notional)}",
+                    *_balance_warning_lines(wiz_preview, notional),
                     _sl_summary_line(wiz_preview, notional),
                     _tp_summary_line(wiz_preview, notional),
                 ]),
@@ -729,29 +765,38 @@ def handle_update(
     if cmd == "/status":
         fresh_user = tracker.get_user_by_chat_id(chat_id)
         subs = tracker.get_user_subscriptions(fresh_user["id"])
-        status_label = "ACTIVE" if fresh_user["is_active"] else "PAUSED"
-        key_label = crypto.mask_key(fresh_user.get("api_key"))
+        status_label = "🟢 ACTIVE" if fresh_user["is_active"] else "⏸️ PAUSED"
+        has_key = bool(fresh_user.get("api_key"))
+        key_label = f"🔑 {crypto.mask_key(fresh_user.get('api_key'))}" if has_key else "🔴 Not connected"
         lines = [
             f"Account Status: {status_label}",
             f"API Key: {key_label}",
             "",
         ]
         if not subs:
-            lines.append("Strategies: None configured (/set BTCUSD)")
+            lines.append("📊 Strategies: None configured (/set BTCUSD)")
         else:
-            lines.append("Strategies:")
+            lines.append("📊 Strategies:")
+            mode_icons = {"long": "📈 Long Only", "short": "📉 Short Only", "both": "🔄 Both"}
             for s in subs:
                 mode = s.get("side_mode") or "both"
+                mode_text = mode_icons.get(mode, f"🔄 {mode}")
+                pos_sz = s.get("last_position_size")
+                if pos_sz and pos_sz > 0:
+                    pos_text = f"🟢 LONG {pos_sz}"
+                elif pos_sz and pos_sz < 0:
+                    pos_text = f"🔴 SHORT {abs(pos_sz)}"
+                else:
+                    pos_text = "⚪ Flat"
                 sl_text = (
-                    f"trail={_pct_label(s['trail_sl_pct'])}"
+                    f"📐 Trail {_pct_label(s['trail_sl_pct'])}"
                     if s.get("trail_sl_pct") is not None
-                    else (f"sl={_pct_label(s['sl_pct'])}" if s.get("sl_pct") is not None else "sl=None")
+                    else (f"🛑 SL {_pct_label(s['sl_pct'])}" if s.get("sl_pct") is not None else "🚫 SL None")
                 )
-                tp_text = f"tp={_pct_label(s['tp_pct'])}" if s.get("tp_pct") is not None else "tp=None"
-                lines.append(
-                    f"• {s['symbol']}: {s['strategy']} ({s['timeframe']}) | {mode} | "
-                    f"size={s['size']} | {sl_text} | {tp_text}"
-                )
+                tp_text = f"🎯 TP {_pct_label(s['tp_pct'])}" if s.get("tp_pct") is not None else "🚫 TP None"
+                lines.append(f"• {s['symbol']}: {s['strategy']} ({s['timeframe']})")
+                lines.append(f"  {mode_text} | 📦 Size: {s['size']} | {pos_text}")
+                lines.append(f"  {sl_text} | {tp_text}")
         send_message("\n".join(lines), chat_id=chat_id)
         return
 
