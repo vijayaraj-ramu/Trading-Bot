@@ -178,7 +178,7 @@ def _prompt_timeframe(chat_id, wiz, timeframes, message_id=None):
         "",
         "Step 3/6: Choose timeframe:",
     ])
-    tfs = [tf for tf in timeframes if tf != "5s"]
+    tfs = list(timeframes)
     rows = []
     for i in range(0, len(tfs), 4):
         rows.append([{"text": tf, "callback_data": f"wiz:tf:{tf}"} for tf in tfs[i : i + 4]])
