@@ -229,6 +229,26 @@ def get_closed_trades(strategy=None):
     return [dict(row) for row in rows]
 
 
+def count_opened_on(target_date, strategy=None):
+    """Return number of trades opened on target_date in local time."""
+    init_db()
+    where_clause = "WHERE strategy = ?" if strategy else ""
+    params = (strategy,) if strategy else ()
+
+    with _connect() as conn:
+        rows = conn.execute(
+            f"SELECT opened_at FROM trades {where_clause}",
+            params,
+        ).fetchall()
+
+    count = 0
+    for row in rows:
+        opened_dt = _parse_local_dt(row["opened_at"])
+        if opened_dt is not None and opened_dt.date() == target_date:
+            count += 1
+    return count
+
+
 def get_strategy_summary(strategy=None):
     """Return closed-trade counts, wins/losses, win rate, and net P&L by strategy."""
     init_db()
@@ -356,15 +376,20 @@ def format_daily_report(report_date=None, strategy=None, open_prices=None):
 
     day_trades = []
     month_trades = []
+    all_trades = []
     for trade in closed_trades:
         closed_dt = _parse_local_dt(trade.get("closed_at"))
         if closed_dt is None:
             continue
         trade_date = closed_dt.date()
+        if trade_date <= target_date:
+            all_trades.append(trade)
         if (trade_date.year, trade_date.month) == target_month and trade_date <= target_date:
             month_trades.append(trade)
         if trade_date == target_date:
             day_trades.append(trade)
+
+    opened_today = count_opened_on(target_date, strategy=strategy)
 
     date_label = target_date.strftime("%-d %b")
     lines = [f"📊 Your {config.REPORT_NAME} P&L · {date_label}", ""]
@@ -375,6 +400,7 @@ def format_daily_report(report_date=None, strategy=None, open_prices=None):
     day_even = sum(1 for t in day_trades if t["pnl"] == 0)
 
     lines.append(f"{_pnl_dot(day_pnl)} P&L: {format_usd_inr(day_pnl)}")
+    lines.append(f"Trades opened: {opened_today}")
     closed_summary = f"Trades closed: {len(day_trades)} · {day_wins} won · {day_losses} lost"
     if day_even:
         closed_summary += f" · {day_even} even"
@@ -390,27 +416,35 @@ def format_daily_report(report_date=None, strategy=None, open_prices=None):
         by_strategy = {}
         for t in day_trades:
             coin = _coin_label(t["symbol"])
-            by_coin[coin] = by_coin.get(coin, 0.0) + t["pnl"]
+            coin_entry = by_coin.setdefault(coin, {"pnl": 0.0, "count": 0})
+            coin_entry["pnl"] += t["pnl"]
+            coin_entry["count"] += 1
             strat = t["strategy"]
-            entry = by_strategy.setdefault(strat, {"pnl": 0.0, "wins": 0, "losses": 0})
+            entry = by_strategy.setdefault(strat, {"pnl": 0.0, "count": 0, "wins": 0, "losses": 0})
             entry["pnl"] += t["pnl"]
+            entry["count"] += 1
             if t["pnl"] > 0:
                 entry["wins"] += 1
             elif t["pnl"] < 0:
                 entry["losses"] += 1
 
-        coin_parts = [f"{coin} {format_usd_inr(val)}" for coin, val in by_coin.items()]
+        coin_parts = [
+            f"{coin} ({info['count']}) {format_usd_inr(info['pnl'])}"
+            for coin, info in by_coin.items()
+        ]
         lines.append("By coin: " + " · ".join(coin_parts))
 
         strat_parts = [
-            f"{name} {format_usd_inr(info['pnl'])} ({info['wins']}W/{info['losses']}L)"
+            f"{name} ({info['count']}) {format_usd_inr(info['pnl'])} ({info['wins']}W/{info['losses']}L)"
             for name, info in by_strategy.items()
         ]
         lines.append("By strategy: " + " · ".join(strat_parts))
 
     month_pnl = sum(t["pnl"] for t in month_trades)
+    all_pnl = sum(t["pnl"] for t in all_trades)
     lines.append("")
     lines.append(f"This month: {format_usd_inr(month_pnl)} over {len(month_trades)} trades")
+    lines.append(f"All time: {format_usd_inr(all_pnl)} over {len(all_trades)} trades")
 
     open_trades = get_open_trades()
     if strategy:
