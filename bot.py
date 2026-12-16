@@ -35,8 +35,20 @@ STRATEGIES = {
 }
 REVERSAL_STRATEGIES = {supertrend, supertrend_recovery}
 ERROR_NOTIFY_COOLDOWN = 300
+POSITION_POLL_SECONDS = 5
 _PRODUCT_CACHE_LOCK = threading.Lock()
 _LATEST_PRICES_LOCK = threading.Lock()
+_SUB_LOCKS = {}
+_SUB_LOCKS_GUARD = threading.Lock()
+
+
+def _get_sub_lock(sub_id):
+    with _SUB_LOCKS_GUARD:
+        lock = _SUB_LOCKS.get(sub_id)
+        if lock is None:
+            lock = threading.Lock()
+            _SUB_LOCKS[sub_id] = lock
+        return lock
 
 
 def api(method, path, params=None, body=None, auth=False, creds=None):
@@ -180,57 +192,245 @@ def _fill_price(response, fallback_price):
     return float(fallback_price)
 
 
-def _latest_close_fill_price(product_id, close_side, fallback_price, creds=None):
+_CLOSE_REASON_LABELS = {
+    "reversal": "Strategy Reversal",
+    "signal_exit": "Signal Exit",
+    "stop_loss": "Stop Loss",
+    "trailing_sl": "Trailing SL",
+    "take_profit": "Take Profit",
+    "liquidation": "Liquidation",
+    "adl": "Auto-Deleveraging (ADL)",
+    "settlement": "Settlement",
+    "manual": "Manual / Exchange",
+    "sl_tp_manual": "SL / TP / Manual",
+}
+
+
+def _aggregate_fills(fills):
+    total_qty = 0.0
+    weighted_px = 0.0
+    total_fee = 0.0
+    total_realized = 0.0
+    has_realized = False
+    for f in fills:
+        px = float(f.get("price") or 0.0)
+        sz = abs(float(f.get("size") or 0.0))
+        if px > 0 and sz > 0:
+            total_qty += sz
+            weighted_px += px * sz
+        total_fee += float(f.get("commission") or 0.0)
+        pos_meta = f.get("new_position") or (f.get("meta_data") or {}).get("new_position") or {}
+        if isinstance(pos_meta, dict) and pos_meta.get("realized_pnl") not in (None, ""):
+            total_realized += float(pos_meta["realized_pnl"])
+            has_realized = True
+    avg_price = (weighted_px / total_qty) if total_qty > 0 else float(fills[0].get("price") or 0.0)
+    return {
+        "price": avg_price,
+        "fee": total_fee,
+        "order_id": fills[0].get("order_id"),
+        "fill_type": str(fills[0].get("fill_type") or "normal").lower(),
+        "realized_pnl": total_realized,
+        "has_realized_pnl": has_realized,
+    }
+
+
+def _get_fill_summary(product_id, creds, order_id=None, side=None, entry_order_id=None):
+    """Fetch matching fill price, fee, order_id, and realized_pnl for a product."""
+    if not creds:
+        return None
     try:
-        res = api("GET", "/v2/fills", {"product_id": product_id, "page_size": 5}, auth=True, creds=creds)
-        for fill in res.get("result") or []:
-            if fill.get("side") == close_side and fill.get("price"):
-                return float(fill["price"])
+        res = api(
+            "GET",
+            "/v2/fills",
+            {"product_ids": str(product_id), "page_size": 20},
+            auth=True,
+            creds=creds,
+        )
+        rows = [
+            f
+            for f in (res.get("result") or [])
+            if int(f.get("product_id") or 0) == int(product_id) and f.get("price")
+        ]
+        if not rows:
+            return None
+
+        matched = []
+        if order_id is not None:
+            matched = [f for f in rows if str(f.get("order_id") or "") == str(order_id)]
+        elif side is not None:
+            for f in rows:
+                if f.get("side") == side:
+                    oid = f.get("order_id")
+                    if oid is not None:
+                        matched = [r for r in rows if str(r.get("order_id") or "") == str(oid)]
+                    else:
+                        matched = [f]
+                    break
+        if not matched:
+            return None
+
+        summary = _aggregate_fills(matched)
+        entry_fee = None
+        if entry_order_id is not None:
+            entry_fills = [f for f in rows if str(f.get("order_id") or "") == str(entry_order_id)]
+            if entry_fills:
+                entry_fee = sum(float(f.get("commission") or 0.0) for f in entry_fills)
+        summary["entry_fee"] = entry_fee
+        return summary
     except Exception:
-        pass
+        return None
+
+
+def _latest_close_fill_price(product_id, close_side, fallback_price, creds=None):
+    summary = _get_fill_summary(product_id, creds, side=close_side)
+    if summary and summary.get("price"):
+        return float(summary["price"])
     return float(fallback_price)
 
 
+def _classify_external_close_reason(close_summary, open_trade, sym_cfg, exit_price, creds):
+    fill_type = (close_summary or {}).get("fill_type") or "normal"
+    if fill_type in {"liquidation", "adl", "settlement"}:
+        return fill_type, _CLOSE_REASON_LABELS[fill_type]
+
+    close_order_id = (close_summary or {}).get("order_id")
+    if close_order_id and creds:
+        try:
+            order = api("GET", f"/v2/orders/{close_order_id}", auth=True, creds=creds).get("result") or {}
+            stop_type = str(order.get("stop_order_type") or "").lower()
+            trail_amt = order.get("trail_amount")
+            if trail_amt not in (None, "", "0", 0) or "trail" in stop_type:
+                return "trailing_sl", _CLOSE_REASON_LABELS["trailing_sl"]
+            if "take_profit" in stop_type:
+                return "take_profit", _CLOSE_REASON_LABELS["take_profit"]
+            if "stop" in stop_type:
+                return "stop_loss", _CLOSE_REASON_LABELS["stop_loss"]
+
+            order_type = str(order.get("order_type") or "").lower()
+            if (
+                order_type == "limit_order"
+                and open_trade is not None
+                and sym_cfg.tp_pct is not None
+                and exit_price
+            ):
+                entry_px = float(open_trade["entry_price"])
+                target_tp = (
+                    entry_px * (1 + sym_cfg.tp_pct)
+                    if open_trade["side"] == "buy"
+                    else entry_px * (1 - sym_cfg.tp_pct)
+                )
+                if target_tp > 0 and abs(float(exit_price) - target_tp) / target_tp <= 0.003:
+                    return "take_profit", _CLOSE_REASON_LABELS["take_profit"]
+        except Exception:
+            pass
+
+    return "manual", _CLOSE_REASON_LABELS["manual"]
+
+
 def _build_close_notification(
-    header,
+    close_reason,
     sym_cfg,
     closed_side,
     closed_size,
     exit_price,
     closed_trade,
-    order_id=None,
-    user_id=None,
+    reason_label=None,
+    fallback_pnl=None,
+    fallback_fee=None,
+    fallback_pnl_pct=None,
 ):
-    side_icon = "📈" if closed_side == "LONG" else "📉"
-    pnl_icon = "⚪"
+    why = reason_label or _CLOSE_REASON_LABELS.get(close_reason, close_reason)
+
+    net_pnl = None
+    pnl_pct = fallback_pnl_pct
+    total_fee = fallback_fee
     if closed_trade is not None:
-        pnl_icon = "🟢" if closed_trade["pnl"] > 0 else ("🔴" if closed_trade["pnl"] < 0 else "⚪")
+        net_pnl = float(closed_trade["pnl"])
+        pnl_pct = float(closed_trade["pnl_pct"])
+        total_fee = float(closed_trade.get("fee") or 0.0)
+    elif fallback_pnl is not None:
+        net_pnl = float(fallback_pnl)
+
+    if net_pnl is not None:
+        pnl_icon = "🟢" if net_pnl > 0 else ("🔴" if net_pnl < 0 else "⚪")
+    else:
+        pnl_icon = "⚪"
 
     lines = [
-        f"{pnl_icon} {header} | {sym_cfg.symbol}",
-        f"{side_icon} Closed: {closed_side} | 📦 Size: {closed_size}",
+        f"{pnl_icon} TRADE CLOSED | {sym_cfg.symbol} ({closed_side} {closed_size})",
+        f"📌 Why: {why}",
         f"📊 Strategy: {sym_cfg.strategy} ({sym_cfg.timeframe})",
     ]
     if closed_trade is not None:
-        pnl = closed_trade["pnl"]
-        pnl_pct = closed_trade["pnl_pct"]
         lines.append(f"💱 Entry: {closed_trade['entry_price']} → Exit: {exit_price}")
-        lines.append(f"💰 PnL: {tracker.format_usd_inr(pnl)} ({pnl_pct:+.2f}%)")
     else:
-        lines.append(f"💵 Ref Price: {exit_price}")
+        lines.append(f"💵 Exit: {exit_price}")
 
-    if order_id is not None:
-        lines.append(f"🆔 Order ID: {order_id}")
+    if total_fee is not None and total_fee != 0:
+        if total_fee > 0:
+            lines.append(f"💸 Fee: {tracker.format_usd_inr(-total_fee)}")
+        else:
+            lines.append(f"💸 Fee Rebate: {tracker.format_usd_inr(-total_fee)}")
 
-    summaries = tracker.get_strategy_summary(sym_cfg.strategy, user_id=user_id)
-    if summaries:
-        s = summaries[0]
-        lines.append(
-            f"📈 Stats ({s['strategy']}): {s['closed_trades']} trades | "
-            f"W={s['wins']} / L={s['losses']} ({s['win_rate']:.1f}%) | "
-            f"Net={tracker.format_usd_inr(s['total_pnl'])}"
-        )
+    if net_pnl is not None:
+        outcome = "Profit" if net_pnl > 0 else ("Loss" if net_pnl < 0 else "PnL")
+        pct_part = f" ({pnl_pct:+.2f}%)" if pnl_pct is not None else ""
+        lines.append(f"💰 {outcome}: {tracker.format_usd_inr(net_pnl)}{pct_part}")
+
     return "\n".join(lines)
+
+
+def _finalize_close_and_notify(
+    sym_cfg,
+    open_size,
+    exit_price,
+    close_reason,
+    close_summary,
+    open_trade,
+    order_id=None,
+    reason_label=None,
+    user_id=0,
+    chat_id=None,
+):
+    exit_fee = float(close_summary["fee"]) if close_summary else 0.0
+    entry_fee_override = (
+        close_summary.get("entry_fee")
+        if (
+            close_summary
+            and close_summary.get("entry_fee") is not None
+            and open_trade is not None
+            and float(open_trade.get("entry_fee") or 0.0) == 0.0
+        )
+        else None
+    )
+    closed_trade = tracker.record_close(
+        sym_cfg.symbol,
+        exit_price,
+        close_reason=close_reason,
+        order_id=order_id,
+        user_id=user_id,
+        exit_fee=exit_fee,
+        entry_fee=entry_fee_override,
+    )
+    fallback_pnl = (
+        float(close_summary["realized_pnl"]) - exit_fee
+        if (closed_trade is None and close_summary and close_summary.get("has_realized_pnl"))
+        else None
+    )
+    notify(
+        _build_close_notification(
+            close_reason,
+            sym_cfg,
+            _side_label(open_size),
+            abs(open_size),
+            exit_price,
+            closed_trade,
+            reason_label=reason_label,
+            fallback_pnl=fallback_pnl,
+            fallback_fee=exit_fee if closed_trade is None else None,
+        ),
+        chat_id=chat_id,
+    )
 
 
 def place_order(product_id, side, price, sym_cfg, tick, creds=None):
@@ -285,25 +485,25 @@ def _close_position(product_id, close_side, open_size, price, sym_cfg, close_rea
         )
 
     close_id = _order_id(close_order)
-    exit_price = _fill_price(close_order, price)
-    closed_trade = tracker.record_close(
-        sym_cfg.symbol,
-        exit_price,
+    open_trade = tracker.get_open_trade(sym_cfg.symbol, user_id=user_id)
+    entry_oid = open_trade.get("entry_order_id") if open_trade else None
+    close_summary = _get_fill_summary(
+        product_id, creds, order_id=close_id, side=close_side, entry_order_id=entry_oid
+    )
+    exit_price = (
+        float(close_summary["price"])
+        if close_summary and close_summary.get("price")
+        else _fill_price(close_order, price)
+    )
+    _finalize_close_and_notify(
+        sym_cfg=sym_cfg,
+        open_size=open_size,
+        exit_price=exit_price,
         close_reason=close_reason,
+        close_summary=close_summary,
+        open_trade=open_trade,
         order_id=close_id,
         user_id=user_id,
-    )
-    notify(
-        _build_close_notification(
-            header,
-            sym_cfg,
-            _side_label(open_size),
-            abs(open_size),
-            exit_price,
-            closed_trade,
-            order_id=close_id,
-            user_id=user_id,
-        ),
         chat_id=chat_id,
     )
 
@@ -369,7 +569,13 @@ def execute_signal(
     order_res, sl_label, tp_price = place_order(product_id, side, price, sym_cfg, tick, creds=creds)
     print(f"[{sym_cfg.symbol}] Order:", order_res)
     order_id = _order_id(order_res)
-    entry_price = _fill_price(order_res, price)
+    entry_summary = _get_fill_summary(product_id, creds, order_id=order_id)
+    entry_price = (
+        float(entry_summary["price"])
+        if entry_summary and entry_summary.get("price")
+        else _fill_price(order_res, price)
+    )
+    entry_fee = float(entry_summary["fee"]) if entry_summary else 0.0
     tracker.record_open(
         sym_cfg.symbol,
         sym_cfg.strategy,
@@ -380,6 +586,7 @@ def execute_signal(
         contract_value=contract_value,
         order_id=order_id,
         user_id=user_id,
+        entry_fee=entry_fee,
     )
     side_icon = "📈" if side == "buy" else "📉"
     order_lines = [
@@ -453,57 +660,74 @@ def _notify_sub_error(sub, error):
     )
 
 
+def _handle_external_close(sub, pid, prev_size, fallback_price, creds, latest_prices=None):
+    sym_cfg = _sub_to_symbol_config(sub)
+    close_side = "sell" if prev_size > 0 else "buy"
+    open_trade = tracker.get_open_trade(sym_cfg.symbol, user_id=sub["user_id"])
+    entry_oid = open_trade.get("entry_order_id") if open_trade else None
+    close_summary = _get_fill_summary(
+        pid, creds, side=close_side, entry_order_id=entry_oid
+    )
+    if close_summary and close_summary.get("price"):
+        exit_price = float(close_summary["price"])
+    else:
+        if fallback_price is None and latest_prices is not None:
+            fallback_price = _get_latest_price(sym_cfg.symbol, latest_prices)
+        exit_price = float(fallback_price or 0.0)
+
+    close_reason, reason_label = _classify_external_close_reason(
+        close_summary, open_trade, sym_cfg, exit_price, creds
+    )
+    tracker.update_subscription_state(sub["id"], last_position_size=0, last_error=None)
+    _finalize_close_and_notify(
+        sym_cfg=sym_cfg,
+        open_size=prev_size,
+        exit_price=exit_price,
+        close_reason=close_reason,
+        close_summary=close_summary,
+        open_trade=open_trade,
+        order_id=close_summary.get("order_id") if close_summary else None,
+        reason_label=reason_label,
+        user_id=sub["user_id"],
+        chat_id=sub["telegram_chat_id"],
+    )
+
+
 def _run_subscription_for_candle(sub, signal, price, product_info):
     pid, tick, contract_value = product_info
-    sym_cfg = _sub_to_symbol_config(sub)
-    strategy = STRATEGIES[sym_cfg.strategy]
-    creds = (sub["api_key"], crypto.decrypt_secret(sub["api_secret_enc"]))
-    chat_id = sub["telegram_chat_id"]
-    user_id = sub["user_id"]
+    with _get_sub_lock(sub["id"]):
+        fresh_sub = tracker.get_subscription_by_id(sub["id"]) or sub
+        sym_cfg = _sub_to_symbol_config(fresh_sub)
+        strategy = STRATEGIES[sym_cfg.strategy]
+        creds = (fresh_sub["api_key"], crypto.decrypt_secret(fresh_sub["api_secret_enc"]))
+        chat_id = fresh_sub["telegram_chat_id"]
+        user_id = fresh_sub["user_id"]
 
-    prev_size = sub.get("last_position_size")
-    current_size = position_size(pid, creds=creds)
-    if prev_size is not None and prev_size != 0 and current_size == 0:
-        close_side = "sell" if prev_size > 0 else "buy"
-        exit_price = _latest_close_fill_price(pid, close_side, price, creds=creds)
-        closed_trade = tracker.record_close(
-            sym_cfg.symbol,
-            exit_price,
-            close_reason="sl_tp_manual",
-            user_id=user_id,
-        )
-        notify(
-            _build_close_notification(
-                "POSITION CLOSED (SL/TP/MANUAL)",
+        prev_size = fresh_sub.get("last_position_size")
+        current_size = position_size(pid, creds=creds)
+        if prev_size is not None and prev_size != 0 and current_size == 0:
+            _handle_external_close(fresh_sub, pid, prev_size, price, creds)
+
+        new_size = current_size
+        if signal:
+            new_size = execute_signal(
+                pid,
+                signal,
+                price,
                 sym_cfg,
-                _side_label(prev_size),
-                abs(prev_size),
-                exit_price,
-                closed_trade,
+                tick,
+                reverse_position=strategy in REVERSAL_STRATEGIES,
+                known_size=current_size,
+                contract_value=contract_value,
+                creds=creds,
                 user_id=user_id,
-            ),
-            chat_id=chat_id,
+                chat_id=chat_id,
+            )
+        tracker.update_subscription_state(
+            fresh_sub["id"],
+            last_position_size=new_size,
+            last_error=None,
         )
-    new_size = current_size
-    if signal:
-        new_size = execute_signal(
-            pid,
-            signal,
-            price,
-            sym_cfg,
-            tick,
-            reverse_position=strategy in REVERSAL_STRATEGIES,
-            known_size=current_size,
-            contract_value=contract_value,
-            creds=creds,
-            user_id=user_id,
-            chat_id=chat_id,
-        )
-    tracker.update_subscription_state(
-        sub["id"],
-        last_position_size=new_size,
-        last_error=None,
-    )
 
 
 def _run_stream_step(symbol, timeframe, stream_state, subs, product_cache):
@@ -616,6 +840,52 @@ def _get_user_balance(user_row):
     return get_wallet_balance(creds) if creds else None
 
 
+def _check_open_position(sub, product_cache, latest_prices):
+    """Detect SL/TP/manual position closure right away for an open subscription."""
+    with _get_sub_lock(sub["id"]):
+        fresh_sub = tracker.get_subscription_by_id(sub["id"])
+        if not fresh_sub or not fresh_sub.get("is_active") or not fresh_sub.get("user_is_active"):
+            return
+        prev_size = fresh_sub.get("last_position_size")
+        if not prev_size:
+            return
+        creds = _user_creds(fresh_sub)
+        if not creds:
+            return
+        pid, _tick, _contract_value = _get_cached_product(
+            fresh_sub["symbol"], product_cache, fresh_sub.get("tick")
+        )
+        current_size = position_size(pid, creds=creds)
+        if current_size == 0:
+            _handle_external_close(
+                fresh_sub, pid, prev_size, None, creds, latest_prices=latest_prices
+            )
+
+
+def _position_watcher_loop(product_cache, latest_prices):
+    """Poll open subscriptions every few seconds so SL/TP/manual closes notify immediately."""
+    while True:
+        try:
+            open_subs = tracker.get_open_subscriptions()
+            if len(open_subs) == 1:
+                try:
+                    _check_open_position(open_subs[0], product_cache, latest_prices)
+                except Exception as exc:
+                    print(f"[position-watcher user={open_subs[0]['user_id']} {open_subs[0]['symbol']}] Error:", exc)
+            elif open_subs:
+                def _safe_check(item):
+                    try:
+                        _check_open_position(item, product_cache, latest_prices)
+                    except Exception as exc:
+                        print(f"[position-watcher user={item['user_id']} {item['symbol']}] Error:", exc)
+
+                with ThreadPoolExecutor(max_workers=min(4, len(open_subs))) as pool:
+                    list(pool.map(_safe_check, open_subs))
+        except Exception as exc:
+            print("[position-watcher] Error:", exc)
+        time.sleep(POSITION_POLL_SECONDS)
+
+
 def _telegram_poller_loop(latest_prices, wake_event):
     raw_offset = tracker.get_meta("tg_update_offset")
     offset = int(raw_offset) if raw_offset else None
@@ -658,6 +928,13 @@ def main():
         )
         poller.start()
         print("Telegram command listener started.")
+
+    watcher = threading.Thread(
+        target=_position_watcher_loop,
+        args=(product_cache, latest_prices),
+        daemon=True,
+    )
+    watcher.start()
 
     subs = tracker.get_active_subscriptions()
     print(f"Bot started | {config.BASE_URL} | active_subscriptions={len(subs)}")

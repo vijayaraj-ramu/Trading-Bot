@@ -841,6 +841,15 @@ def handle_update(
         else:
             lines.append("📊 Strategies:")
             mode_icons = {"long": "📈 Long Only", "short": "📉 Short Only", "both": "🔄 Both"}
+            open_prices = {}
+            if open_prices_fn:
+                try:
+                    open_prices = open_prices_fn() or {}
+                except Exception:
+                    open_prices = {}
+            product_cache = {}
+            has_creds = bool(fresh_user.get("api_key") and fresh_user.get("api_secret_enc"))
+
             for s in subs:
                 mode = s.get("side_mode") or "both"
                 mode_text = mode_icons.get(mode, f"🔄 {mode}")
@@ -851,6 +860,27 @@ def handle_update(
                     pos_text = f"🔴 SHORT {abs(pos_sz)}"
                 else:
                     pos_text = "⚪ Flat"
+
+                margin_suffix = ""
+                try:
+                    sym = s["symbol"]
+                    if sym not in product_cache and product_fn:
+                        info = product_fn(sym)
+                        if isinstance(info, (tuple, list)) and len(info) >= 3:
+                            product_cache[sym] = (info[0], float(info[2]))
+                    p_entry = product_cache.get(sym)
+                    px = open_prices.get(sym)
+                    if px is None and price_fn:
+                        px = price_fn(sym)
+                    if p_entry and px is not None:
+                        pid, contract_val = p_entry
+                        lev = leverage_fn(pid, fresh_user) if (leverage_fn and has_creds) else None
+                        lots = abs(pos_sz) if (pos_sz and pos_sz != 0) else int(s["size"])
+                        notional = lots * contract_val * float(px)
+                        margin_suffix = f" | Value: {_format_amt(notional)} | {_margin_info({'leverage': lev}, notional)}"
+                except Exception:
+                    margin_suffix = ""
+
                 sl_text = (
                     f"📐 Trail {_pct_label(s['trail_sl_pct'])}"
                     if s.get("trail_sl_pct") is not None
@@ -859,7 +889,7 @@ def handle_update(
                 tp_text = f"🎯 TP {_pct_label(s['tp_pct'])}" if s.get("tp_pct") is not None else "🚫 TP None"
                 lines.append(f"• {s['symbol']}: {s['strategy']} ({s['timeframe']})")
                 lines.append(f"  {mode_text} | 📦 Size: {s['size']} | {sl_text} | {tp_text}")
-                lines.append(f"  {pos_text}")
+                lines.append(f"  {pos_text}{margin_suffix}")
         send_message("\n".join(lines), chat_id=chat_id)
         return
 

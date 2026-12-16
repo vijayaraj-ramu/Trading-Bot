@@ -54,10 +54,12 @@ CREATE TABLE IF NOT EXISTS trades (
     contract_value REAL NOT NULL DEFAULT 1.0,
     entry_price REAL NOT NULL,
     entry_order_id TEXT,
+    entry_fee REAL NOT NULL DEFAULT 0.0,
     opened_at TEXT NOT NULL,
     exit_price REAL,
     exit_order_id TEXT,
     close_reason TEXT,
+    fee REAL NOT NULL DEFAULT 0.0,
     pnl REAL,
     pnl_pct REAL,
     status TEXT NOT NULL DEFAULT 'open',
@@ -124,6 +126,10 @@ def init_db():
         }
         if "user_id" not in cols:
             conn.execute("ALTER TABLE trades ADD COLUMN user_id INTEGER NOT NULL DEFAULT 0")
+        if "entry_fee" not in cols:
+            conn.execute("ALTER TABLE trades ADD COLUMN entry_fee REAL NOT NULL DEFAULT 0.0")
+        if "fee" not in cols:
+            conn.execute("ALTER TABLE trades ADD COLUMN fee REAL NOT NULL DEFAULT 0.0")
         conn.execute("CREATE INDEX IF NOT EXISTS idx_trades_user ON trades (user_id, status)")
         sub_cols = {
             row["name"]
@@ -432,6 +438,54 @@ def get_active_subscriptions():
     return [dict(row) for row in rows]
 
 
+def get_subscription_by_id(sub_id):
+    """Return a single subscription joined with user credentials and active flags."""
+    init_db()
+    with _DB_LOCK, _connect() as conn:
+        row = conn.execute(
+            """
+            SELECT
+                s.*,
+                u.telegram_chat_id,
+                u.api_key,
+                u.api_secret_enc,
+                u.is_active AS user_is_active
+            FROM subscriptions s
+            JOIN users u ON u.id = s.user_id
+            WHERE s.id = ?
+            """,
+            (sub_id,),
+        ).fetchone()
+    return dict(row) if row else None
+
+
+def get_open_subscriptions():
+    """Return active subscriptions that currently track a non-zero open position."""
+    init_db()
+    with _DB_LOCK, _connect() as conn:
+        rows = conn.execute(
+            """
+            SELECT
+                s.*,
+                u.telegram_chat_id,
+                u.api_key,
+                u.api_secret_enc
+            FROM subscriptions s
+            JOIN users u ON u.id = s.user_id
+            WHERE s.is_active = 1
+              AND u.is_active = 1
+              AND s.last_position_size IS NOT NULL
+              AND s.last_position_size != 0
+              AND u.api_key IS NOT NULL
+              AND u.api_key != ''
+              AND u.api_secret_enc IS NOT NULL
+              AND u.api_secret_enc != ''
+            ORDER BY s.symbol ASC, u.id ASC
+            """
+        ).fetchall()
+    return [dict(row) for row in rows]
+
+
 _UNSET = object()
 
 
@@ -522,11 +576,13 @@ def record_open(
     contract_value=1.0,
     order_id=None,
     user_id=0,
+    entry_fee=0.0,
 ):
     """Record a newly opened trade; close any stale open row for the user+symbol first."""
     init_db()
     now = _now_iso()
     order_id_str = str(order_id) if order_id is not None else None
+    entry_fee_val = float(entry_fee or 0.0)
     with _DB_LOCK, _connect() as conn:
         conn.execute(
             """
@@ -540,9 +596,9 @@ def record_open(
             """
             INSERT INTO trades (
                 user_id, symbol, strategy, timeframe, side, size, contract_value,
-                entry_price, entry_order_id, opened_at, status
+                entry_price, entry_order_id, entry_fee, opened_at, status
             )
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'open')
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'open')
             """,
             (
                 user_id,
@@ -554,14 +610,23 @@ def record_open(
                 float(contract_value),
                 float(entry_price),
                 order_id_str,
+                entry_fee_val,
                 now,
             ),
         )
         return cur.lastrowid
 
 
-def record_close(symbol, exit_price, close_reason="closed", order_id=None, user_id=None):
-    """Close the latest open trade for symbol (and user_id) and compute realized P&L."""
+def record_close(
+    symbol,
+    exit_price,
+    close_reason="closed",
+    order_id=None,
+    user_id=None,
+    exit_fee=0.0,
+    entry_fee=None,
+):
+    """Close the latest open trade for symbol (and user_id) and compute fee-adjusted P&L."""
     init_db()
     now = _now_iso()
     exit_val = float(exit_price)
@@ -586,21 +651,26 @@ def record_close(symbol, exit_price, close_reason="closed", order_id=None, user_
         if row is None:
             return None
 
-        pnl, pnl_pct = _compute_pnl(
+        gross_pnl, _ = _compute_pnl(
             row["side"],
             row["size"],
             row["contract_value"],
             row["entry_price"],
             exit_val,
         )
+        eff_entry_fee = float(entry_fee) if entry_fee is not None else float(row["entry_fee"] or 0.0)
+        total_fee = eff_entry_fee + float(exit_fee or 0.0)
+        pnl = gross_pnl - total_fee
+        notional = float(row["entry_price"]) * float(row["size"]) * float(row["contract_value"])
+        pnl_pct = (pnl / notional) * 100.0 if notional else 0.0
         conn.execute(
             """
             UPDATE trades
             SET exit_price = ?, exit_order_id = ?, close_reason = ?,
-                pnl = ?, pnl_pct = ?, status = 'closed', closed_at = ?
+                entry_fee = ?, fee = ?, pnl = ?, pnl_pct = ?, status = 'closed', closed_at = ?
             WHERE id = ?
             """,
-            (exit_val, order_id_str, close_reason, pnl, pnl_pct, now, row["id"]),
+            (exit_val, order_id_str, close_reason, eff_entry_fee, total_fee, pnl, pnl_pct, now, row["id"]),
         )
         updated = dict(row)
         updated.update(
@@ -608,6 +678,8 @@ def record_close(symbol, exit_price, close_reason="closed", order_id=None, user_
                 "exit_price": exit_val,
                 "exit_order_id": order_id_str,
                 "close_reason": close_reason,
+                "entry_fee": eff_entry_fee,
+                "fee": total_fee,
                 "pnl": pnl,
                 "pnl_pct": pnl_pct,
                 "status": "closed",
