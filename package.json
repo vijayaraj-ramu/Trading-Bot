@@ -6,6 +6,7 @@
     "start": ".venv/bin/python -u bot.py",
     "test:telegram": ".venv/bin/python -m notifications.telegram",
     "stats": ".venv/bin/python -m tracker",
-    "stats:telegram": ".venv/bin/python -m tracker --telegram"
+    "stats:telegram": ".venv/bin/python -m tracker --telegram",
+    "backtest": ".venv/bin/python backtest.py"
   }
 }

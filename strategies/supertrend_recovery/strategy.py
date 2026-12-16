@@ -20,8 +20,8 @@ def _wilder_atr(high, low, close, period):
     return seeded_range.ewm(alpha=1 / period, adjust=False).mean()
 
 
-def get_trend_and_band(df):
-    """Return (previous_trend, current_trend, st_band) or (None, None, None)."""
+def get_trend_history(df):
+    """Return list of (previous_trend, trend, st_band) per bar from bar 0..N-1."""
     period = config.ATR_PERIOD
     if period < 1:
         raise ValueError("ATR_PERIOD must be at least 1.")
@@ -33,7 +33,7 @@ def get_trend_and_band(df):
         raise ValueError("RECOVERY_THRESHOLD must be non-negative.")
 
     if len(df) < max(period, 2):
-        return None, None, None
+        return []
 
     high = pd.to_numeric(df["high"])
     low = pd.to_numeric(df["low"])
@@ -41,7 +41,7 @@ def get_trend_and_band(df):
 
     atr = _wilder_atr(high, low, close, period)
     if pd.isna(atr.iloc[-1]):
-        return None, None, None
+        return []
 
     alpha = config.RECOVERY_ALPHA / 100.0
     src = (high + low) / 2.0
@@ -53,6 +53,7 @@ def get_trend_and_band(df):
     switch_price = float("nan")
     trend = 1
     previous_trend = 1
+    history = []
 
     for index in range(len(close)):
         previous_trend = trend
@@ -62,6 +63,7 @@ def get_trend_and_band(df):
         if pd.isna(current_atr):
             if index == 0:
                 switch_price = current_close
+            history.append((None, None, None))
             continue
 
         current_upper = float(upper_base.iloc[index])
@@ -107,8 +109,18 @@ def get_trend_and_band(df):
         if index == 0:
             switch_price = current_close
 
-    band_val = None if pd.isna(st_band) else float(st_band)
-    return previous_trend, trend, band_val
+        band_val = None if pd.isna(st_band) else float(st_band)
+        history.append((previous_trend, trend, band_val))
+
+    return history
+
+
+def get_trend_and_band(df):
+    """Return (previous_trend, current_trend, st_band) or (None, None, None)."""
+    history = get_trend_history(df)
+    if not history:
+        return None, None, None
+    return history[-1]
 
 
 def get_trend_pair(df):

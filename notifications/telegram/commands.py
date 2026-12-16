@@ -112,8 +112,6 @@ def _sl_summary_line(wiz, notional):
         pct = wiz["sl_pct"]
         risk = notional * pct
         return f"Stop Loss: Fixed {_pct_label(pct)} · Risk ~{_format_amt(risk)}"
-    if wiz.get("strategy") == "ema_supertrend_recovery":
-        return "Stop Loss: SuperTrend Line Trail"
     return "Stop Loss: None"
 
 
@@ -239,13 +237,8 @@ def _prompt_sl(chat_id, wiz, message_id=None):
         "Step 5/6: Choose Stop Loss (Fixed, Trailing, or Skip):",
         f"• 1% Risk = ~{_format_amt(notional * 0.01)} | 2% Risk = ~{_format_amt(notional * 0.02)}",
     ])
-    none_label = (
-        "📈 Trail SuperTrend Line (Recommended)"
-        if wiz.get("strategy") == "ema_supertrend_recovery"
-        else "🚫 No Stop Loss"
-    )
     markup = _kb([
-        [{"text": none_label, "callback_data": "wiz:sl:none:0"}],
+        [{"text": "🚫 No Stop Loss", "callback_data": "wiz:sl:none:0"}],
         [
             {"text": "🛑 Fixed 0.5%", "callback_data": "wiz:sl:fixed:0.005"},
             {"text": "🛑 Fixed 1%", "callback_data": "wiz:sl:fixed:0.01"},
@@ -854,15 +847,7 @@ def handle_update(
                 sl_text = (
                     f"📐 Trail {_pct_label(s['trail_sl_pct'])}"
                     if s.get("trail_sl_pct") is not None
-                    else (
-                        f"🛑 SL {_pct_label(s['sl_pct'])}"
-                        if s.get("sl_pct") is not None
-                        else (
-                            "📐 Trail SuperTrend Line"
-                            if s["strategy"] == "ema_supertrend_recovery"
-                            else "🚫 SL None"
-                        )
-                    )
+                    else (f"🛑 SL {_pct_label(s['sl_pct'])}" if s.get("sl_pct") is not None else "🚫 SL None")
                 )
                 tp_text = f"🎯 TP {_pct_label(s['tp_pct'])}" if s.get("tp_pct") is not None else "🚫 TP None"
                 lines.append(f"• {s['symbol']}: {s['strategy']} ({s['timeframe']})")

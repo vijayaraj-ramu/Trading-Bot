@@ -5,10 +5,11 @@ import pandas as pd
 from . import config
 
 
-def get_signal(df):
+def get_trend_history(df):
+    """Return list of (previous_trend, trend) per bar from bar 0..N-1."""
     period = config.ATR_PERIOD
     if len(df) < max(period, 2):
-        return None
+        return []
 
     high = pd.to_numeric(df["high"])
     low = pd.to_numeric(df["low"])
@@ -37,6 +38,7 @@ def get_signal(df):
     up = raw_up.iloc[0]
     down = raw_down.iloc[0]
     trend = 1
+    history = [(1, 1)]
 
     for index in range(1, len(close)):
         current_up = raw_up.iloc[index]
@@ -53,7 +55,16 @@ def get_signal(df):
             trend = 1
         elif previous_trend == 1 and current_close < previous_up:
             trend = -1
+        history.append((previous_trend, trend))
 
+    return history
+
+
+def get_signal(df):
+    history = get_trend_history(df)
+    if not history:
+        return None
+    previous_trend, trend = history[-1]
     if trend != previous_trend:
         return "buy" if trend == 1 else "sell"
     return None

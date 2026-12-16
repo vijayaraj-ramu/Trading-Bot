@@ -20,7 +20,7 @@ from notifications import notify
 from notifications.telegram import commands as tg_commands
 from notifications.telegram import config as tg_config
 from notifications.telegram import get_updates
-from strategies import ema_crossover, ema_supertrend_recovery, supertrend, supertrend_recovery
+from strategies import supertrend, supertrend_recovery
 from tracker import crypto
 
 TF_SECONDS = {
@@ -29,12 +29,10 @@ TF_SECONDS = {
 }
 
 STRATEGIES = {
-    "ema_crossover": ema_crossover,
     "supertrend": supertrend,
     "supertrend_recovery": supertrend_recovery,
-    "ema_supertrend_recovery": ema_supertrend_recovery,
 }
-REVERSAL_STRATEGIES = {supertrend, supertrend_recovery, ema_supertrend_recovery}
+REVERSAL_STRATEGIES = {supertrend, supertrend_recovery}
 ERROR_NOTIFY_COOLDOWN = 300
 POSITION_POLL_SECONDS = 5
 _PRODUCT_CACHE_LOCK = threading.Lock()
@@ -440,20 +438,7 @@ def _finalize_close_and_notify(
     )
 
 
-def _valid_stop_for_side(side, price, stop_price, tick):
-    if stop_price is None:
-        return None
-    sl_val = rt(float(stop_price), tick)
-    if sl_val <= 0:
-        return None
-    if side == "buy" and sl_val < price:
-        return sl_val
-    if side == "sell" and sl_val > price:
-        return sl_val
-    return None
-
-
-def place_order(product_id, side, price, sym_cfg, tick, creds=None, stop_price=None):
+def place_order(product_id, side, price, sym_cfg, tick, creds=None):
     body = {
         "product_id": product_id,
         "size": sym_cfg.size,
@@ -472,11 +457,6 @@ def place_order(product_id, side, price, sym_cfg, tick, creds=None, stop_price=N
         sl_price = str(rt(sl, tick))
         body["bracket_stop_loss_price"] = sl_price
         sl_label = sl_price
-    elif sym_cfg.strategy == "ema_supertrend_recovery":
-        line_sl = _valid_stop_for_side(side, price, stop_price, tick)
-        if line_sl is not None:
-            body["bracket_stop_loss_price"] = str(line_sl)
-            sl_label = f"{line_sl} (ST Line)"
     if sym_cfg.tp_pct is not None:
         tp = price * (1 + sym_cfg.tp_pct) if side == "buy" else price * (1 - sym_cfg.tp_pct)
         tp_price = str(rt(tp, tick))
@@ -545,7 +525,6 @@ def execute_signal(
     creds=None,
     user_id=0,
     chat_id=None,
-    stop_price=None,
 ):
     side_mode = getattr(sym_cfg, "side_mode", "both") or "both"
     allowed_entry = (
@@ -555,24 +534,6 @@ def execute_signal(
     )
 
     size = position_size(product_id, creds=creds) if known_size is None else known_size
-    if side in {"close_long", "close_short"}:
-        target_open = (side == "close_long" and size > 0) or (side == "close_short" and size < 0)
-        if target_open:
-            _close_position(
-                product_id,
-                "sell" if size > 0 else "buy",
-                size,
-                price,
-                sym_cfg,
-                close_reason="signal_exit",
-                header="POSITION CLOSED (SIGNAL EXIT)",
-                creds=creds,
-                user_id=user_id,
-                chat_id=chat_id,
-            )
-            return 0
-        return size
-
     if size:
         opposite = (size > 0 and side == "sell") or (size < 0 and side == "buy")
         if not opposite or (not reverse_position and allowed_entry):
@@ -611,7 +572,7 @@ def execute_signal(
         return 0
 
     order_res, sl_label, tp_price = place_order(
-        product_id, side, price, sym_cfg, tick, creds=creds, stop_price=stop_price
+        product_id, side, price, sym_cfg, tick, creds=creds
     )
     print(f"[{sym_cfg.symbol}] Order:", order_res)
     order_id = _order_id(order_res)
@@ -739,74 +700,7 @@ def _handle_external_close(sub, pid, prev_size, fallback_price, creds, latest_pr
     )
 
 
-def _sync_trailing_line_stop(product_id, open_size, price, stop_price, tick, creds, sym_cfg, user_id):
-    """Move an open stop-loss order along the SuperTrend Recovery band (never widens SL)."""
-    if (
-        not open_size
-        or sym_cfg.strategy != "ema_supertrend_recovery"
-        or sym_cfg.sl_pct is not None
-        or sym_cfg.trail_sl_pct is not None
-    ):
-        return
-
-    entry_side = "buy" if open_size > 0 else "sell"
-    close_side = "sell" if open_size > 0 else "buy"
-    target_sl = _valid_stop_for_side(entry_side, price, stop_price, tick)
-    if target_sl is None:
-        return
-
-    try:
-        res = api("GET", "/v2/orders", {"product_id": product_id, "state": "open"}, auth=True, creds=creds)
-        sl_order = None
-        for order in res.get("result") or []:
-            if int(order.get("product_id") or 0) != int(product_id):
-                continue
-            stop_type = str(order.get("stop_order_type") or "").lower()
-            if (
-                order.get("side") == close_side
-                and "stop" in stop_type
-                and "take_profit" not in stop_type
-            ):
-                sl_order = order
-                break
-
-        if sl_order is not None:
-            curr_stop = float(sl_order.get("stop_price") or 0.0)
-            improved = (
-                (open_size > 0 and target_sl > curr_stop)
-                or (open_size < 0 and (curr_stop == 0.0 or target_sl < curr_stop))
-            )
-            if improved:
-                api(
-                    "PUT",
-                    "/v2/orders",
-                    body={"id": sl_order["id"], "product_id": product_id, "stop_price": str(target_sl)},
-                    auth=True,
-                    creds=creds,
-                )
-                print(f"[{sym_cfg.symbol}] Trailed SuperTrend SL: {curr_stop} -> {target_sl}")
-        elif tracker.get_open_trade(sym_cfg.symbol, user_id=user_id) is not None:
-            api(
-                "POST",
-                "/v2/orders",
-                body={
-                    "product_id": product_id,
-                    "size": abs(open_size),
-                    "side": close_side,
-                    "order_type": "market_order",
-                    "stop_order_type": "stop_loss_order",
-                    "stop_price": str(target_sl),
-                    "reduce_only": True,
-                },
-                auth=True,
-                creds=creds,
-            )
-            print(f"[{sym_cfg.symbol}] Set SuperTrend SL -> {target_sl}")
-    except Exception as exc:
-        print(f"[{sym_cfg.symbol}] Trail ST SL sync warning:", exc)
-
-
-def _run_subscription_for_candle(sub, signal, price, product_info, stop_price=None):
+def _run_subscription_for_candle(sub, signal, price, product_info):
     pid, tick, contract_value = product_info
     with _get_sub_lock(sub["id"]):
         fresh_sub = tracker.get_subscription_by_id(sub["id"]) or sub
@@ -835,10 +729,7 @@ def _run_subscription_for_candle(sub, signal, price, product_info, stop_price=No
                 creds=creds,
                 user_id=user_id,
                 chat_id=chat_id,
-                stop_price=stop_price,
             )
-        if new_size != 0 and current_size != 0 and stop_price is not None:
-            _sync_trailing_line_stop(pid, new_size, price, stop_price, tick, creds, sym_cfg, user_id)
         tracker.update_subscription_state(
             fresh_sub["id"],
             last_position_size=new_size,
@@ -858,21 +749,15 @@ def _run_stream_step(symbol, timeframe, stream_state, subs, product_cache):
     price = float(df["close"].iloc[-1])
     stream_state["last_price"] = price
 
-    # Compute each needed strategy signal (and optional line stop) once for this closed candle.
+    # Compute each needed strategy signal once for this closed candle.
     signals = {}
-    stop_prices = {}
     for sub in subs:
         strat_name = sub["strategy"]
         if strat_name not in signals:
             strategy = STRATEGIES.get(strat_name)
             if strategy is None:
                 continue
-            if hasattr(strategy, "get_signal_and_stop"):
-                sig, line_stop = strategy.get_signal_and_stop(df)
-                signals[strat_name] = sig
-                stop_prices[strat_name] = line_stop
-            else:
-                signals[strat_name] = strategy.get_signal(df)
+            signals[strat_name] = strategy.get_signal(df)
 
     for strat_name, sig in signals.items():
         print(
@@ -894,13 +779,7 @@ def _run_stream_step(symbol, timeframe, stream_state, subs, product_cache):
         strat_name = sub["strategy"]
         try:
             product_info = _get_cached_product(symbol, product_cache, sub.get("tick"))
-            _run_subscription_for_candle(
-                sub,
-                signals[strat_name],
-                price,
-                product_info,
-                stop_price=stop_prices.get(strat_name),
-            )
+            _run_subscription_for_candle(sub, signals[strat_name], price, product_info)
         except Exception as exc:
             print(f"[user={sub['user_id']} {symbol}] Error:", exc)
             _notify_sub_error(sub, exc)
