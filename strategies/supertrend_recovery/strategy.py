@@ -20,8 +20,8 @@ def _wilder_atr(high, low, close, period):
     return seeded_range.ewm(alpha=1 / period, adjust=False).mean()
 
 
-def get_signal(df):
-    """Return 'buy', 'sell', or None based on the latest closed candle's trend flip."""
+def get_trend_and_band(df):
+    """Return (previous_trend, current_trend, st_band) or (None, None, None)."""
     period = config.ATR_PERIOD
     if period < 1:
         raise ValueError("ATR_PERIOD must be at least 1.")
@@ -33,7 +33,7 @@ def get_signal(df):
         raise ValueError("RECOVERY_THRESHOLD must be non-negative.")
 
     if len(df) < max(period, 2):
-        return None
+        return None, None, None
 
     high = pd.to_numeric(df["high"])
     low = pd.to_numeric(df["low"])
@@ -41,7 +41,7 @@ def get_signal(df):
 
     atr = _wilder_atr(high, low, close, period)
     if pd.isna(atr.iloc[-1]):
-        return None
+        return None, None, None
 
     alpha = config.RECOVERY_ALPHA / 100.0
     src = (high + low) / 2.0
@@ -107,6 +107,21 @@ def get_signal(df):
         if index == 0:
             switch_price = current_close
 
+    band_val = None if pd.isna(st_band) else float(st_band)
+    return previous_trend, trend, band_val
+
+
+def get_trend_pair(df):
+    """Return (previous_trend, current_trend) as 1 (bullish) or -1 (bearish), or (None, None)."""
+    previous_trend, trend, _ = get_trend_and_band(df)
+    return previous_trend, trend
+
+
+def get_signal(df):
+    """Return 'buy', 'sell', or None based on the latest closed candle's trend flip."""
+    previous_trend, trend = get_trend_pair(df)
+    if previous_trend is None:
+        return None
     if trend != previous_trend:
         return "buy" if trend == 1 else "sell"
     return None
