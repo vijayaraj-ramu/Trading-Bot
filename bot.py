@@ -356,10 +356,16 @@ def _build_close_notification(
     else:
         pnl_icon = "⚪"
 
+    source_line = (
+        f"📊 Strategy: {sym_cfg.strategy} ({sym_cfg.timeframe})"
+        if closed_trade is not None
+        else "🙋 Source: Manual Trade (Not Bot Strategy)"
+    )
+
     lines = [
         f"{pnl_icon} TRADE CLOSED | {sym_cfg.symbol} ({closed_side} {closed_size})",
         f"📌 Why: {why}",
-        f"📊 Strategy: {sym_cfg.strategy} ({sym_cfg.timeframe})",
+        source_line,
     ]
     if closed_trade is not None:
         lines.append(f"💱 Entry: {closed_trade['entry_price']} → Exit: {exit_price}")
